@@ -1,5 +1,5 @@
 import type { YuyiChatEntry } from "@/yuyi/api";
-import type { WeChatSelectedPeer } from "@/stores/wechat-mode-store";
+import { peerToSelection, type WeChatSelectedPeer } from "@/stores/wechat-mode-store";
 
 export type NotificationTarget =
   | { type: "peer"; peer: WeChatSelectedPeer }
@@ -25,7 +25,7 @@ export function resolveNotificationTarget(
   if (conversation.peer.kind === "task" && peerKey.startsWith("task:")) {
     return { type: "task", rootTaskId: peerKey.slice(5), title: conversation.peer.title };
   }
-  return { type: "peer", peer: { ...conversation.peer } };
+  return { type: "peer", peer: peerToSelection(conversation.peer) };
 }
 
 export function resolveNotificationPeer(

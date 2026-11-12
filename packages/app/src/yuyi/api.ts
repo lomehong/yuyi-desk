@@ -113,12 +113,107 @@ export interface YuyiChatMessage {
   parentTaskId?: string;
 }
 
-export interface OwnerBroadcastResult {
-  ok: boolean;
-  delivery: "injected" | "mailed" | "delivered" | "failed";
-  messageId?: string;
+/** v3 工单阶段（daemon 导出表 §3.2 的客户端镜像） */
+export type YuyiTaskStage =
+  | "person/answer"
+  | "person/review"
+  | "person/blocked"
+  | "failed"
+  | "queued"
+  | "working"
+  | "idle"
+  | "closed";
+
+export interface YuyiTaskMandate {
+  strength: string;
+  scope: string;
+  basis: string;
+  routerReason?: string;
+  originTriggerId?: string;
+}
+
+export interface YuyiTaskAssignment {
+  workerId: string;
+  replyTo: string;
+  state: string;
+  startedAt?: number;
+  endedAt?: number;
+  outcome?: string;
+}
+
+export interface YuyiTaskReport {
+  workerId: string;
+  /** progress 为协议扩展预留态（v1 不产生，视图防御性过滤） */
+  kind: "ready" | "waiting" | "failed" | "progress";
+  text: string;
+  at: number;
+}
+
+export interface YuyiPendingQuestion {
+  cause: "router-clarify" | "worker-question";
+  question: string;
+  options?: Array<{ label: string; action: string }>;
+  askedAt: number;
+  expiresAt?: number;
+  answeredAt?: number;
+}
+
+/** 工单投影行（GET /api/yuyi/tasks；seq 即版本，taskId+seq 幂等对账） */
+export interface YuyiProjectionRow {
   taskId: string;
-  detail?: string;
+  seq: number;
+  threadKey?: string;
+  title?: string;
+  groupKey?: string;
+  mandate?: YuyiTaskMandate;
+  stage: YuyiTaskStage;
+  stageHistory?: Array<{ from: string; to: string; cause?: string; at: number }>;
+  parentTaskId?: string;
+  assignments?: YuyiTaskAssignment[];
+  reports?: YuyiTaskReport[];
+  pendingQuestion?: YuyiPendingQuestion;
+  createdAt: number;
+  endedAt?: number;
+  closedAt?: number;
+  closedReason?: string;
+  stalledAt?: number;
+  lastTurnAt?: number;
+}
+
+/** 分段器聚合计数（daemon 出聚合，前端不自行合成 personOrFail） */
+export interface YuyiTaskBadges {
+  unread: number;
+  personOrFail: number;
+  stalled: number;
+}
+
+export type YuyiTaskWriteResult =
+  | { ok: true; row: YuyiProjectionRow }
+  | { ok: false; reason: string };
+
+/** chat/send 派单管线决议（v3 §5.3） */
+export interface YuyiChatRoute {
+  kind: "direct" | "fast-path" | "router-llm" | "ask-owner";
+  rule?: string;
+  workerId?: string;
+  taskId?: string;
+  taskIds?: string[];
+}
+
+export interface YuyiTasksClient {
+  fetchTasks: (filter?: { stage?: string; since?: number }) => Promise<YuyiProjectionRow[]>;
+  fetchTaskDetail: (taskId: string) => Promise<YuyiProjectionRow>;
+  fetchBadges: () => Promise<YuyiTaskBadges>;
+  closeTask: (taskId: string, reason?: string) => Promise<YuyiTaskWriteResult>;
+  reassignTask: (
+    taskId: string,
+    workerId: string,
+    saveRule?: boolean,
+  ) => Promise<YuyiProjectionRow>;
+  answerTask: (
+    taskId: string,
+    input: { answer: string; action?: string },
+  ) => Promise<YuyiTaskWriteResult>;
 }
 
 export interface YuyiTaskIndex {
@@ -182,7 +277,10 @@ export interface YuyiChatClient {
   searchChatMessages: (
     query: string,
     options: { includeArchived?: boolean; limit?: number; signal?: AbortSignal },
-  ) => Promise<{ results: YuyiChatSearchResult[] }>;
+  ) => Promise<{
+    results: YuyiChatSearchResult[];
+    tickets?: Array<{ taskId: string; title?: string; stage: string }>;
+  }>;
   setChatArchived: (peerKey: string, archived: boolean) => Promise<void>;
   setChatPinned: (peerKey: string, pinned: boolean) => Promise<void>;
   deleteChat: (peerKey: string) => Promise<void>;
@@ -190,13 +288,6 @@ export interface YuyiChatClient {
   fetchTaskMessages?: (
     rootTaskId: string,
   ) => Promise<{ rootTaskId: string; messages: YuyiChatMessage[] }>;
-  broadcastChat?: (input: {
-    title: string;
-    text: string;
-    taskId: string;
-    parentTaskId?: string;
-    myName?: string;
-  }) => Promise<OwnerBroadcastResult>;
   sendChat: (
     to: string,
     text: string,
@@ -208,6 +299,8 @@ export interface YuyiChatClient {
     delivery?: "injected" | "mailed" | "delivered" | "failed";
     /** 本地流水 id（乐观气泡与 history 对账键） */
     messageId?: string;
+    /** v3 派单管线决议（router/task 线程；直连 peer 无此字段） */
+    route?: YuyiChatRoute;
   }>;
   fetchChatUnread: () => Promise<number>;
   /** 只读预览（不 markRead；通知桥/乐观对账高频专用） */
@@ -249,6 +342,17 @@ export interface YuyiClient {
     note?: string;
   }) => Promise<{ ok: boolean; detail?: string }>;
   chats: YuyiChatClient;
+  tasks: YuyiTasksClient;
+  workers: { fetchWorkers: () => Promise<YuyiWorkerEntry[]> };
+}
+
+/** v3 WorkerRegistry 快照（@补全/改派选择数据源） */
+export interface YuyiWorkerEntry {
+  id: string;
+  kind: string;
+  display: string;
+  online?: boolean;
+  trust: "local" | "confirmed" | "candidate";
 }
 
 async function request<T>(
@@ -355,12 +459,11 @@ export function createYuyiClient(host: HostProfile): YuyiClient {
         const params = new URLSearchParams({ q: query });
         if (options.includeArchived) params.set("includeArchived", "true");
         if (options.limit) params.set("limit", String(options.limit));
-        return request<{ results: YuyiChatSearchResult[] }>(
-          origin,
-          `/api/yuyi/chat/search?${params}`,
-          { signal: options.signal },
-          bearer,
-        );
+        // v3 G22（§6.5⑥）：服务端已扩 task 维度，返回 {results, tickets}
+        return request<{
+          results: YuyiChatSearchResult[];
+          tickets?: Array<{ taskId: string; title?: string; stage: string }>;
+        }>(origin, `/api/yuyi/chat/search?${params}`, { signal: options.signal }, bearer);
       },
       setChatArchived: (peerKey, archived) => {
         if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
@@ -407,18 +510,15 @@ export function createYuyiClient(host: HostProfile): YuyiClient {
           bearer,
         );
       },
-      broadcastChat: (input) => {
-        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
-        return request<OwnerBroadcastResult>(
-          origin,
-          "/api/yuyi/chat/broadcast",
-          { method: "POST", body: JSON.stringify(input) },
-          bearer,
-        );
-      },
       sendChat: (to, text, myName) => {
         if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
-        return request<{ ok: boolean; detail?: string }>(
+        return request<{
+          ok: boolean;
+          detail?: string;
+          delivery?: "injected" | "mailed" | "delivered" | "failed";
+          messageId?: string;
+          route?: YuyiChatRoute;
+        }>(
           origin,
           "/api/yuyi/chat/send",
           { method: "POST", body: JSON.stringify({ to, text, myName }) },
@@ -479,6 +579,67 @@ export function createYuyiClient(host: HostProfile): YuyiClient {
           { method: "POST", body: JSON.stringify({ peerKey, ttlMs }) },
           bearer,
         ).then(() => undefined);
+      },
+    },
+    // v3 M3-R3：工单投影读 + 生命周期写（daemon /api/yuyi/tasks/*）
+    tasks: {
+      fetchTasks: (filter) => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        const params = new URLSearchParams();
+        if (filter?.stage) params.set("stage", filter.stage);
+        if (filter?.since !== undefined) params.set("since", String(filter.since));
+        const query = params.size > 0 ? `?${params}` : "";
+        return request<YuyiProjectionRow[]>(origin, `/api/yuyi/tasks${query}`, {}, bearer);
+      },
+      fetchTaskDetail: (taskId) => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        return request<YuyiProjectionRow>(
+          origin,
+          `/api/yuyi/tasks/${encodeURIComponent(taskId)}`,
+          {},
+          bearer,
+        );
+      },
+      fetchBadges: () => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        return request<YuyiTaskBadges>(origin, "/api/yuyi/tasks/badges", {}, bearer);
+      },
+      closeTask: (taskId, reason) => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        return request<YuyiTaskWriteResult>(
+          origin,
+          `/api/yuyi/tasks/${encodeURIComponent(taskId)}/close`,
+          { method: "POST", body: JSON.stringify(reason ? { reason } : {}) },
+          bearer,
+        );
+      },
+      reassignTask: (taskId, workerId, saveRule) => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        return request<YuyiProjectionRow>(
+          origin,
+          `/api/yuyi/tasks/${encodeURIComponent(taskId)}/reassign`,
+          // v3 G18（§5.3）：saveRule? 随改派下发
+          {
+            method: "POST",
+            body: JSON.stringify({ workerId, ...(saveRule ? { saveRule: true } : {}) }),
+          },
+          bearer,
+        );
+      },
+      answerTask: (taskId, input) => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        return request<YuyiTaskWriteResult>(
+          origin,
+          `/api/yuyi/tasks/${encodeURIComponent(taskId)}/answer`,
+          { method: "POST", body: JSON.stringify(input) },
+          bearer,
+        );
+      },
+    },
+    workers: {
+      fetchWorkers: () => {
+        if (!origin) return Promise.reject(new YuyiApiError("no http origin", 0));
+        return request<YuyiWorkerEntry[]>(origin, "/api/yuyi/workers", {}, bearer);
       },
     },
   };

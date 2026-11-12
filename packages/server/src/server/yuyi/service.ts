@@ -35,20 +35,43 @@ import {
 } from "./conversations.js";
 import { YuyiLink, type YuyiBinding } from "./link.js";
 import type { YuyiMessage } from "@qianji/protocol";
-import { appendTaskRecord, taskView } from "@qianji/core/task-record";
-import { rollTaskSegmentIfNeeded } from "@qianji/core/task-segments";
+import { appendTaskRecord, listTaskIds, readTask } from "@qianji/core/task-record";
 import { TurnEventProjection, runAgentTurn, type TurnProjection } from "./turn-events.js";
 import { DaemonApprovalService, type DaemonApproval } from "./approval-service.js";
+import { TasksProjectionStore, type ProjectionRow } from "./tasks-projection.js";
+import { TicketWriter } from "./core-writer.js";
+import { WorkerRegistry, registryFromConfig } from "./worker-registry.js";
+import {
+  periodicReconcile,
+  startupReconcile,
+  type ReconcileAction,
+  type ReconcileWorker,
+} from "./task-reconcile.js";
+import { shouldEmitSummary } from "./parallel-group.js";
+import { resolveFastPath } from "./fast-path.js";
+import { MessageRouter, type RouteResolution } from "./message-router.js";
+import { rebuildProjectionFromCore } from "./projection-rebuild.js";
+import { RuleStore } from "./router-rules.js";
+import type { CallModel } from "./router-call.js";
+import {
+  normalizeTurnOutcome,
+  normalizeRunStartTimeout,
+  injectionBackoff,
+  truncateWords,
+} from "./report-normalize.js";
+import type { StageFacts } from "./task-stage.js";
 
 type AgentEvent = Parameters<Parameters<AgentManager["subscribe"]>[0]>[0];
 
-export interface YuyiRuntimeEvent {
-  kind: "peers-changed" | "turn-changed" | "approval-changed";
-  peerKey: string;
-  busy?: boolean;
-  turn?: TurnProjection;
-  approval?: DaemonApproval;
-}
+export type YuyiRuntimeEvent =
+  | {
+      kind: "peers-changed" | "turn-changed" | "approval-changed";
+      peerKey: string;
+      busy?: boolean;
+      turn?: TurnProjection;
+      approval?: DaemonApproval;
+    }
+  | { kind: "task"; taskId: string; stage: string; seq: number };
 
 /** 事件/清单里的 agent 快照（只取我们关心的字段） */
 interface AgentSnapshotLike {
@@ -64,6 +87,8 @@ export interface YuyiServiceOptions {
   agentStorage: AgentStorage;
   /** daemon 数据目录（~/.paseo）——凭证缓存落盘位置 */
   agentStoragePath?: string;
+  /** v3 Router 模型注入（缺省=未配置→诚实降级 askOwner 澄清） */
+  routerModel?: CallModel;
   logger: Logger;
 }
 
@@ -165,6 +190,18 @@ export class YuyiService {
   private chats!: ConversationStore;
   private inboxPollTimer: ReturnType<typeof setInterval> | null = null;
   private stateTimer: ReturnType<typeof setInterval> | null = null;
+  private taskReconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private tasksProjection!: TasksProjectionStore;
+  private ticketWriter!: TicketWriter;
+  private workerRegistry!: WorkerRegistry;
+  private ruleStore!: RuleStore;
+  private messageRouter!: MessageRouter;
+  private deliverAttempts = new Map<string, number>();
+  /** v3 §3.2c：注入退避重试定时器（与 15s drain 去重，见 deliverTicket 开头） */
+  private readonly deliverRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private emittedGroups = new Set<string>();
+  /** v3 §5.2：drain 处理层 seen-set（append 的 hubId 去重是持久兜底，这里是快路径） */
+  private drainedHubIds = new Set<string>();
   private readonly turnsByReplyTo = new TurnEventProjection();
   private readonly approvals: DaemonApprovalService;
 
@@ -175,8 +212,23 @@ export class YuyiService {
       agentStorage: opts.agentStorage,
       logger: this.logger,
       knownSecrets: () => this.knownSecrets(),
-      onChange: (approval) =>
-        this.emitChatEvent({ kind: "approval-changed", peerKey: "*", approval }),
+      // v3 G29（§5.2:280）：审批记录持久化（本机恢复）
+      dir: opts.agentStoragePath ?? join(homedir(), ".yuyi-desk"),
+      onChange: (approval) => {
+        this.emitChatEvent({ kind: "approval-changed", peerKey: "*", approval });
+        // v3 审批三层联动：approvalId 权威在 Hub，票阶段是其投影
+        if (approval.taskId && this.ticketWriter) {
+          void this.ticketWriter
+            .applyApproval(approval.taskId, {
+              approvalId: approval.approvalId,
+              state: approval.state,
+            })
+            .then(() => this.drainTaskEffects())
+            .catch((error) =>
+              this.logger.warn({ err: error, taskId: approval.taskId }, "approval linkage failed"),
+            );
+        }
+      },
     });
     this.turnsByReplyTo.subscribe((turn) => {
       const binding = [...this.byPaseo.values()].find(
@@ -409,6 +461,32 @@ export class YuyiService {
   // ---- 「Agent 微信」M1：Owner 直发 + 会话面 ----
 
   /** Owner 本人直发（UI 输入框 → Hub Owner 通道 → 本地流水 out 条目） */
+  /** v3 入口反转：Owner 对总管/任务会话说话 → 派单管线（直连 peer 仍走 sendAsOwner 逃生门） */
+  async routeOwnerMessage(input: {
+    text: string;
+    to: string;
+    myName?: string;
+    messageId?: string;
+  }): Promise<RouteResolution> {
+    const isTask = input.to.startsWith("task:");
+    // v3 G27/G20：记录 Owner 追问时间（ownerMessageSinceReport 的真实数据源）
+    if (isTask) {
+      await this.tasksProjection.update(input.to.slice("task:".length), {
+        lastOwnerMessageAt: Date.now(),
+      });
+    }
+    const resolution = await this.messageRouter.route({
+      text: input.text,
+      threadKey: input.to,
+      threadKind: isTask ? "task" : "router",
+      taskId: isTask ? input.to.slice("task:".length) : undefined,
+      messageId: input.messageId ?? randomUUID(),
+      myName: input.myName,
+    });
+    await this.drainTaskEffects();
+    return resolution;
+  }
+
   async sendAsOwner(input: { to: string; text: string; myName?: string }): Promise<{
     ok: boolean;
     detail?: string;
@@ -443,88 +521,13 @@ export class YuyiService {
       id: messageId,
       at: Date.now(),
       dir: "out",
+      triggerKind: "owner",
       text,
       from: { name: input.myName ?? "我" },
       hubId: message.id,
       ack: { ok: ack.ok, detail: ack.detail, delivery },
     });
     return { ok: ack.ok, detail: ack.detail, delivery, messageId };
-  }
-
-  async broadcastAsOwner(input: {
-    text: string;
-    title: string;
-    taskId: string;
-    parentTaskId?: string;
-    myName?: string;
-  }): Promise<{
-    ok: boolean;
-    delivery: "injected" | "mailed" | "delivered" | "failed";
-    messageId?: string;
-    taskId: string;
-    detail?: string;
-  }> {
-    const title = input.title.trim();
-    const text = input.text.trim();
-    const requestedTaskId = input.taskId.trim();
-    const guard = validateBroadcastRequest(title, text, requestedTaskId, {
-      connected: this.link?.connected === true,
-      broadcastSupported: this.link?.ownerBroadcastSupported === true,
-    });
-    if (guard) {
-      return { ok: false, delivery: "failed", taskId: requestedTaskId, detail: guard };
-    }
-    const taskId = rollTaskSegmentIfNeeded(requestedTaskId, input.myName ?? "Owner");
-    const parentTaskId = taskId !== requestedTaskId ? requestedTaskId : input.parentTaskId;
-    const message: YuyiMessage = {
-      id: `broadcast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-      mode: "notify",
-      text,
-      time: Date.now(),
-      to: { target: "*" },
-      from: {
-        device: this.cachedConfig?.device ?? "",
-        name: input.myName ?? "我",
-      } as YuyiMessage["from"],
-      taskId,
-      ...(parentTaskId ? { parentTaskId } : {}),
-    };
-    const recorded = appendTaskRecord(taskId, {
-      kind: "request",
-      msgId: message.id,
-      from: { device: message.from.device, name: input.myName ?? "我" },
-      to: { target: "*" },
-      text,
-    });
-    if (!recorded.ok) {
-      return {
-        ok: false,
-        delivery: "failed",
-        taskId,
-        detail: `任务段写入失败：${recorded.reason ?? "io"}`,
-      };
-    }
-    const ack = await this.link?.sendFromOwner(message);
-    if (!ack) {
-      return { ok: false, delivery: "failed", taskId, detail: "yuyi 链接未激活" };
-    }
-    const delivery = classifyOwnerDelivery(ack.ok, ack.detail ?? "");
-    const messageId = randomUUID();
-    await this.chats.append(
-      { key: `task:${requestedTaskId}`, title, kind: "task" },
-      {
-        id: messageId,
-        at: Date.now(),
-        dir: "out",
-        text,
-        from: { name: input.myName ?? "我", role: "owner" },
-        hubId: message.id,
-        taskId,
-        ...(parentTaskId ? { parentTaskId } : {}),
-        ack: { ok: ack.ok, detail: ack.detail, delivery },
-      },
-    );
-    return { ok: ack.ok, detail: ack.detail, delivery, messageId, taskId };
   }
 
   async taskMessages(rootTaskId: string): Promise<unknown> {
@@ -540,7 +543,18 @@ export class YuyiService {
     query: string,
     options: { includeArchived: boolean; limit: number; signal: AbortSignal },
   ): Promise<unknown> {
-    return { results: await this.chats.searchMessages(query, options) };
+    const results = await this.chats.searchMessages(query, options);
+    // v3：搜索扩 task 维度（标题 + 派单理由）
+    const q = query.toLowerCase();
+    const tickets = (this.tasksProjection?.list() ?? [])
+      .filter(
+        (row) =>
+          (row.title ?? "").toLowerCase().includes(q) ||
+          (row.mandate?.routerReason ?? "").toLowerCase().includes(q),
+      )
+      .slice(0, options.limit)
+      .map((row) => ({ taskId: row.taskId, title: row.title, stage: row.stage }));
+    return { results, tickets };
   }
 
   async chatHistoryAround(
@@ -747,7 +761,19 @@ export class YuyiService {
    * 3s 廉价探针：inboxCount(limit=0) 只问未读计数、零副作用；计数较上轮变化
    * 才触发全量 drain（归组+ack）。15s 强制对账一次（count 误判兜底）。
    */
+  /** v3 §5.1b Worker presence：本机绑定存在 ⇒ online。绑定是持久事实；agent 懒加载（agents.total=0）不代表不可派单，deliver 管线自行处理。随 3s 探针刷新，驱动 Fast-Path 规则 3 */
+  private refreshWorkerPresence(): void {
+    if (!this.workerRegistry) return;
+    const boundAgentIds = new Set<string>();
+    for (const binding of this.byPaseo.values()) boundAgentIds.add(binding.agentId);
+    for (const entry of this.workerRegistry.matchable()) {
+      if (entry.trust !== "local") continue;
+      this.workerRegistry.setOnline(entry.id, boundAgentIds.has(entry.id));
+    }
+  }
+
   private async pollInboxProbe(): Promise<void> {
+    this.refreshWorkerPresence();
     if (!this.link?.connected || !this.chats) return;
     try {
       let changed = false;
@@ -811,6 +837,7 @@ export class YuyiService {
       const msg = e?.message;
       const hubId = msg?.id;
       if (!hubId) continue;
+      if (this.drainedHubIds.has(hubId)) continue;
       ackIds.push(hubId);
       const from = (msg?.from ?? {}) as {
         name?: string;
@@ -836,8 +863,37 @@ export class YuyiService {
         // 协议引用链/任务段（UI v2 结果卡引用行 + 旁观回合分组的数据基础）
         ...(msg.replyTo ? { replyTo: String(msg.replyTo) } : {}),
         ...(msg.taskId ? { taskId: String(msg.taskId) } : {}),
+        triggerKind: "worker",
       };
-      await this.chats.append(peer, chatMsg);
+      // v3 §6.1：按 taskId + 投影 threadKey 分流，Report 不落错会话
+      const taskId = msg.taskId ? String(msg.taskId) : undefined;
+      const projection = taskId ? this.tasksProjection?.get(taskId) : undefined;
+      const message: ChatMessage = {
+        ...chatMsg,
+        // 带 taskId 的入向即 Worker 回报（Report），四类语义里 report 类此前从未生产写入（G31）
+        triggerKind: taskId ? "report" : "worker",
+      };
+      if (!taskId) {
+        // 普通 Worker 消息：直连会话
+        await this.chats.append(peer, message);
+      } else if (projection?.threadKey === "router") {
+        // 规则 2：Router 派单票 Report 不落 Worker 直连会话；落任务会话 + Router 摘要
+        await this.chats.appendTaskMessage(message);
+        await this.chats.append(
+          { key: "router", title: "总管", kind: "task" },
+          // G31：前端 YuyiChatMessage 只认 kind=system；G5：对外摘要 ≤100 词硬限
+          { ...message, text: truncateWords(message.text, 100), kind: "system" },
+        );
+      } else {
+        // 规则 1：Direct 票只投影直连会话 + 任务会话两处（不进 Router 会话）
+        await this.chats.append(peer, message);
+        await this.chats.appendTaskMessage(message);
+      }
+      this.drainedHubIds.add(hubId);
+      if (this.drainedHubIds.size > 10_000) {
+        const first = this.drainedHubIds.values().next().value;
+        if (first !== undefined) this.drainedHubIds.delete(first);
+      }
     }
     if (ackIds.length > 0 && this.link) {
       await this.link.inboxAck(ackIds, binding.recipientID).catch(() => {});
@@ -942,6 +998,17 @@ export class YuyiService {
       deliverToAgent: (binding, message) => this.deliverToAgent(binding, message),
       onDeviceControl: (op, agentId, opts) => this.handleDeviceControl(op, agentId, opts),
       onTurnEvent: (frame) => this.turnsByReplyTo.apply(frame),
+      onTaskPhase: (frame) => {
+        // v3 R6/G24：跨设备 phase:stalled → 本机投影同步停滞标记
+        if (frame.phase !== "stalled") return;
+        void (async () => {
+          const row = this.tasksProjection.get(frame.taskId);
+          if (!row || row.stalledAt) return;
+          appendTaskRecord(frame.taskId, { kind: "phase", name: "stalled", note: "remote" });
+          const updated = await this.tasksProjection.update(frame.taskId, { stalledAt: frame.at });
+          this.emitTaskEvent(updated);
+        })();
+      },
       onApprovalRequest: (frame) => {
         if (!frame.approvalId || !frame.summary || !frame.expiresAt) return;
         this.approvals.registerExternal({
@@ -983,6 +1050,53 @@ export class YuyiService {
     );
     this.chatStoreSubscription?.();
     this.chatStoreSubscription = this.chats.subscribe((event) => this.emitChatEvent(event));
+    // v3 M3-R1：工单投影 + 所有者写入 + 注册表 + 启动对账（投影可清空重建，core 是真相）
+    this.tasksProjection = new TasksProjectionStore({
+      dir: this.opts.agentStoragePath ?? join(homedir(), ".yuyi-desk"),
+      onCorruptLine: (line) =>
+        this.logger.warn({ line: line.slice(0, 200) }, "tasks-projection corrupt line skipped"),
+    });
+    await this.tasksProjection.load();
+    // 崩溃窗口收敛：core 领先投影（写 core 后、写投影前崩溃）→ 从真相重建缺失票
+    const missing = listTaskIds().filter((id) => !this.tasksProjection.get(id));
+    if (missing.length > 0) {
+      await rebuildProjectionFromCore(this.tasksProjection, missing);
+      this.logger.info({ count: missing.length }, "v3 projection rebuilt from core truth");
+    }
+    this.ticketWriter = new TicketWriter(this.tasksProjection);
+    this.workerRegistry = registryFromConfig(config.agents);
+    this.refreshWorkerPresence();
+    this.ruleStore = new RuleStore({
+      dir: this.opts.agentStoragePath ?? join(homedir(), ".yuyi-desk"),
+    });
+    await this.ruleStore.load();
+    this.messageRouter = new MessageRouter({
+      store: this.tasksProjection,
+      writer: this.ticketWriter,
+      registry: this.workerRegistry,
+      rules: this.ruleStore,
+      callModel:
+        this.opts.routerModel ??
+        (async () => {
+          throw new Error("router model not configured");
+        }),
+      auditDir: this.opts.agentStoragePath ?? join(homedir(), ".yuyi-desk"),
+      // v3 G21：Router 上下文窗口数据源（§5.4）
+      conversations: this.chats,
+    });
+    for (const action of startupReconcile(this.reconcileContext())) {
+      await this.executeReconcileAction(action);
+    }
+    await this.drainTaskEffects();
+    this.taskReconcileTimer = setInterval(() => {
+      void (async () => {
+        for (const action of periodicReconcile(this.reconcileContext())) {
+          await this.executeReconcileAction(action);
+        }
+        await this.drainTaskEffects();
+      })().catch((error) => this.logger.warn({ err: error }, "task reconcile failed"));
+    }, 15_000);
+    this.taskReconcileTimer.unref?.();
     // UI v2 批次1（状态反馈 G3）：3s inboxCount 廉价探针（limit=0 零副作用）——
     // 计数变化才全量 drain（归组+ack）；15s 强制对账一次兜底防漏。回信可见延迟
     // 30s（daemon 15s+App 15s 串联）→ daemon 侧 ≤3s。
@@ -1003,8 +1117,423 @@ export class YuyiService {
     );
   }
 
+  // ---------- v3 工单投影：对账 / 效果 drain / tasks API ----------
+
+  private reconcileContext() {
+    const workers: ReconcileWorker[] = this.workerRegistry.list().map((entry) => {
+      // 本机 Worker 用 agentManager 实测 run 状态（§5.1a：不得用常量误判）；
+      // 远端 candidate 无本机 run 概念，startupReconcile 已跳过（remote 标记）。
+      const binding = [...this.byPaseo.values()].find((b) => b.agentId === entry.id);
+      const hasInFlightRun = binding
+        ? this.opts.agentManager.hasInFlightRun(binding.paseoAgentId)
+        : false;
+      return {
+        id: entry.id,
+        online: entry.online ?? false,
+        // v1 无并发槽位管理（§5.1b inUse 不持久化、重启实测重建），恒 true；
+        // 人的直连消息永远有额外槽（§3.1）。
+        hasFreeSlot: true,
+        hasInFlightRun,
+        remote: entry.trust === "candidate",
+      };
+    });
+    // attachedTriggers：以投影的未投递 deliver 效果为近似数据源
+    // （§5.1 要求的 originTriggerId 索引属后续增强，见 G18）。
+    const attachedTriggers = this.tasksProjection.list().flatMap((row) =>
+      (row.pendingEffects ?? [])
+        .filter((effect) => effect.kind === "deliver")
+        .map((effect) => ({
+          triggerId: effect.key,
+          taskId: row.taskId,
+          delivered: false,
+          acknowledged: false,
+        })),
+    );
+    return {
+      rows: this.tasksProjection.list(),
+      coreEvents: (taskId: string) => readTask(taskId).events,
+      attachedTriggers,
+      workers,
+      now: Date.now(),
+      staleAfterMs: 2 * 3_600_000,
+    };
+  }
+
+  private async executeReconcileAction(action: ReconcileAction): Promise<void> {
+    switch (action.kind) {
+      case "orphan":
+        this.logger.warn(
+          { taskId: action.taskId, triggerId: action.triggerId },
+          "v3 orphan trigger without ticket",
+        );
+        return;
+      case "end_unknown": {
+        const row = this.tasksProjection.get(action.taskId);
+        const replyTo =
+          row?.assignments?.find((a) => a.workerId === action.workerId)?.replyTo ?? "";
+        await this.ticketWriter.applyTurn(
+          action.taskId,
+          { workerId: action.workerId, replyTo, state: "ended", outcome: "unknown" },
+          this.reportFacts(action.taskId, "failed"),
+        );
+        await this.ticketWriter.applyReport(
+          action.taskId,
+          { workerId: action.workerId, kind: "failed", text: "", cause: "unknown" },
+          this.reportFacts(action.taskId, "failed"),
+        );
+        await this.drainTaskEffects();
+        return;
+      }
+      case "deliver_queued": {
+        const row = this.tasksProjection.get(action.taskId);
+        const effect = row?.pendingEffects?.find((e) => e.kind === "deliver");
+        if (effect?.payload) await this.deliverTicket(action.taskId, effect.key, effect.payload);
+        return;
+      }
+      case "release":
+        this.logger.info(
+          { taskId: action.taskId, triggerId: action.triggerId },
+          "v3 release: undelivered follow-up re-enters routing",
+        );
+        await this.tasksProjection.markEffectDone(
+          action.taskId,
+          "release",
+          this.tasksProjection.get(action.taskId)?.seq ?? 0,
+        );
+        return;
+      case "drain_effect": {
+        const row = this.tasksProjection.get(action.taskId);
+        const effect = row?.pendingEffects?.find(
+          (e) => e.kind === action.effectKind && e.key === action.key,
+        );
+        if (action.effectKind === "deliver" && effect?.payload) {
+          await this.deliverTicket(action.taskId, action.key, effect.payload);
+        } else if (action.effectKind === "sse" && row) {
+          this.emitTaskEvent(row);
+          await this.tasksProjection.markEffectDone(action.taskId, "sse", effect?.seq ?? row.seq);
+        } else if (effect) {
+          await this.tasksProjection.markEffectDone(action.taskId, action.effectKind, effect.seq);
+        }
+        return;
+      }
+      case "stall": {
+        const row = this.tasksProjection.get(action.taskId);
+        if (!row || row.stalledAt) return;
+        appendTaskRecord(action.taskId, { kind: "phase", name: "stalled" });
+        const updated = await this.tasksProjection.update(action.taskId, { stalledAt: Date.now() });
+        this.emitTaskEvent(updated);
+        // G24/R6：phase:stalled 跨设备可见（经 Hub 转发 Owner 其他设备）
+        const workerId = row.assignments?.[0]?.workerId;
+        const binding = workerId
+          ? [...this.byPaseo.values()].find((b) => b.agentId === workerId)
+          : undefined;
+        if (binding) {
+          await this.link
+            ?.sendTaskPhase(binding, { taskId: action.taskId, phase: "stalled" })
+            .catch(() => {});
+        }
+        return;
+      }
+      case "auto_dispatch": {
+        const row = this.tasksProjection.get(action.taskId);
+        if (!row || row.stage !== "person/answer") return;
+        // §4.5/F4：澄清票超时自动派单并通知；此刻 Fast-Path 可命中
+        const decision = resolveFastPath({
+          message: row.mandate?.scope ?? row.title ?? "",
+          threadKey: row.threadKey ?? "router",
+          threadKind: "router",
+          activeTickets: [],
+          registry: this.workerRegistry,
+          rules: this.ruleStore,
+          cwd: process.cwd(),
+          now: Date.now(),
+        });
+        const workerId = decision.workerId ?? decision.workerIds?.[0];
+        // 无可用 Worker 则继续等待（不强行错派）；有则同票补 Mandate+Assignment 转 working
+        if (!workerId) return;
+        await this.ticketWriter.answer(action.taskId, {
+          answer: "timeout-auto-dispatch",
+          action: `dispatch:${workerId}`,
+        });
+        await this.drainTaskEffects();
+        return;
+      }
+    }
+  }
+
+  private async drainTaskEffects(): Promise<void> {
+    for (const effect of this.tasksProjection.pendingEffects()) {
+      const row = this.tasksProjection.get(effect.taskId);
+      if (!row) continue;
+      if (effect.kind === "deliver") {
+        if (effect.payload) await this.deliverTicket(effect.taskId, effect.key, effect.payload);
+      } else if (effect.kind === "sse") {
+        this.emitTaskEvent(row);
+        await this.tasksProjection.markEffectDone(effect.taskId, "sse", effect.seq);
+      } else if (effect.kind === "release") {
+        // F21：idle → 未投递 deliver 效果继续由本循环 drain（唤醒续接，不吞消息）；
+        // closed → 丢弃未投递追问（Owner 显式关闭意图）
+        if (row.stage === "closed") {
+          for (const pending of row.pendingEffects ?? []) {
+            if (pending.kind === "deliver") {
+              await this.tasksProjection.markEffectDone(effect.taskId, "deliver", pending.seq);
+            }
+          }
+          this.logger.info(
+            { taskId: effect.taskId },
+            "v3 release: closed ticket undelivered follow-ups discarded",
+          );
+        }
+        await this.tasksProjection.markEffectDone(effect.taskId, "release", effect.seq);
+      } else {
+        // notify：R5 阶段驱动通知接入；当前仅确认水位
+        await this.tasksProjection.markEffectDone(effect.taskId, effect.kind, effect.seq);
+      }
+    }
+  }
+
+  private async deliverTicket(taskId: string, key: string, payload: unknown): Promise<void> {
+    // 退避中：等定时器，不被 15s drain 节拍重复触发（保证 2s→60s 指数间隔真实生效）
+    if (this.deliverRetryTimers.has(key)) return;
+    const { message, workerId } = (payload ?? {}) as { message?: YuyiMessage; workerId?: string };
+    const binding = [...this.byPaseo.values()].find((b) => b.agentId === workerId);
+    if (!message || !binding) {
+      this.logger.warn({ taskId, key }, "v3 deliver effect missing message/binding");
+      await this.tasksProjection.markEffectDone(
+        taskId,
+        "deliver",
+        this.tasksProjection.get(taskId)?.seq ?? 0,
+      );
+      return;
+    }
+    try {
+      await this.deliverToAgent(binding, { ...message, taskId });
+      await this.tasksProjection.markEffectDone(
+        taskId,
+        "deliver",
+        this.tasksProjection.get(taskId)?.seq ?? 0,
+      );
+      this.deliverAttempts.delete(key);
+    } catch (error) {
+      const attempt = (this.deliverAttempts.get(key) ?? 0) + 1;
+      this.deliverAttempts.set(key, attempt);
+      this.logger.warn({ err: error, taskId, attempt }, "v3 deliver failed");
+      const backoff = injectionBackoff(attempt);
+      if (backoff.retry) {
+        // §3.2c/§4.5：注入 settle 失败 → 2s→60s 指数退避重试×3，重试期落 phase:delivering 供对账
+        appendTaskRecord(taskId, { kind: "phase", name: "delivering", note: `attempt=${attempt}` });
+        this.scheduleDeliverRetry(taskId, key, payload, backoff.delayMs);
+        return;
+      }
+      // 重试耗尽 → failed hold(cause:delivery)
+      await this.ticketWriter.applyReport(
+        taskId,
+        { workerId: workerId ?? "", kind: "failed", text: "", cause: "delivery" },
+        this.reportFacts(taskId, "failed", "delivery"),
+      );
+      await this.tasksProjection.markEffectDone(
+        taskId,
+        "deliver",
+        this.tasksProjection.get(taskId)?.seq ?? 0,
+      );
+      await this.drainTaskEffects();
+    }
+  }
+
+  /** v3 §3.2c：注入退避重试调度（2s→60s 指数）；与 15s drain 去重 */
+  private scheduleDeliverRetry(
+    taskId: string,
+    key: string,
+    payload: unknown,
+    delayMs: number,
+  ): void {
+    const existing = this.deliverRetryTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.deliverRetryTimers.delete(key);
+      void this.deliverTicket(taskId, key, payload);
+    }, delayMs);
+    this.deliverRetryTimers.set(key, timer);
+  }
+
+  /**
+   * v3 G27：§3.2「阶段 = 存量事实导出」的真实数据源——
+   * 从投影行 + 注册表读存量事实，不再写死常量；这是唯一归一层的输入。
+   */
+  private reportFacts(
+    taskId: string,
+    kind: "ready" | "waiting" | "failed",
+    cause?: string,
+  ): StageFacts {
+    const row = this.tasksProjection?.get(taskId);
+    const latestReportAt = row?.reports?.at(-1)?.at ?? 0;
+    return {
+      closed: row?.stage === "closed",
+      approvalPending: row?.approvalRef?.state === "pending",
+      approvalExpired: row?.approvalRef?.state === "expired",
+      latestReport: kind,
+      deliveryRetriesExhausted: cause === "delivery",
+      // Owner 追问解除 failed hold（§3.2c）：Owner 最近追问晚于最新 Report
+      ownerMessageSinceReport: (row?.lastOwnerMessageAt ?? 0) > latestReportAt,
+      allWorkersOffline: this.workerRegistry.matchable().every((w) => w.online === false),
+      dispatched: true,
+      hasFreeSlot: true,
+      assignmentEnded: kind !== "waiting",
+      pendingQuestion: row?.pendingQuestion,
+    };
+  }
+
+  private emitTaskEvent(row: ProjectionRow): void {
+    this.emitChatEvent({ kind: "task", taskId: row.taskId, stage: row.stage, seq: row.seq });
+  }
+
+  listTasks(filter: { stage?: string; since?: number } = {}): ProjectionRow[] {
+    return this.tasksProjection
+      .list({ since: filter.since })
+      .filter((row) => !filter.stage || row.stage === filter.stage);
+  }
+
+  /** v3 §5.3：注册表快照（@补全/改派选择数据源；远端自报仅候选展示） */
+  listWorkers(): unknown[] {
+    return this.workerRegistry.list();
+  }
+
+  taskDetail(taskId: string): ProjectionRow | undefined {
+    return this.tasksProjection.get(taskId);
+  }
+
+  async taskBadges(): Promise<{ unread: number; personOrFail: number; stalled: number }> {
+    const rows = this.tasksProjection.list();
+    return {
+      unread: await this.chats.totalUnread(),
+      personOrFail: rows.filter((r) => r.stage.startsWith("person/") || r.stage === "failed")
+        .length,
+      stalled: rows.filter((r) => r.stalledAt && r.stage === "working").length,
+    };
+  }
+
+  async closeTask(ticketId: string, reason?: string): Promise<unknown> {
+    const before = this.tasksProjection.get(ticketId);
+    const result = await this.ticketWriter.close(ticketId, reason);
+    if (result.ok) {
+      // v3 G29（§4.5:190 / §5.3:291）：本机 working 票关闭联动 cancelAgentRun
+      if (before?.stage === "working") {
+        const workerId = before.assignments?.find((a) => a.state !== "ended")?.workerId;
+        const binding = workerId
+          ? [...this.byPaseo.values()].find((b) => b.agentId === workerId)
+          : undefined;
+        if (binding) {
+          await this.opts.agentManager.cancelAgentRun(binding.paseoAgentId).catch(() => {});
+        }
+      }
+      this.emitTaskEvent(result.row);
+      await this.drainTaskEffects();
+    }
+    return result;
+  }
+
+  async reassignTask(
+    ticketId: string,
+    workerId: string,
+    saveRule?: boolean,
+  ): Promise<ProjectionRow> {
+    const before = this.tasksProjection.get(ticketId);
+    const row = await this.ticketWriter.reassign(ticketId, workerId);
+    // v3 G18（§4.3 防污染）：规则命中→改派计数，连续 3 次即被改派则建议停用
+    const reason = before?.mandate?.routerReason;
+    if (reason?.startsWith("rule:")) {
+      const rule = this.ruleStore.rules().find((r) => r.name === reason.slice(5));
+      if (rule) this.ruleStore.recordReassign(rule);
+    }
+    // v3 G18（§4.3 沉淀流程）：改派确认时可沉淀为路由规则（title 确定性分词预填候选键）
+    if (saveRule) {
+      this.ruleStore.sediment({
+        title: row.title ?? ticketId,
+        workerId,
+        registry: this.workerRegistry,
+      });
+    }
+    this.emitTaskEvent(row);
+    await this.drainTaskEffects();
+    return row;
+  }
+
+  async answerTask(ticketId: string, input: { answer: string; action?: string }): Promise<unknown> {
+    const result = await this.ticketWriter.answer(ticketId, input);
+    if (result.ok) {
+      this.emitTaskEvent(result.row);
+      await this.drainTaskEffects();
+    }
+    return result;
+  }
+
+  /** 最小直连建票（R1）：Owner 直发消息 → 票 + deliver 效果（携带原文 payload） */
+  async createDirectTicket(
+    message: YuyiMessage,
+    binding: YuyiBinding,
+    peerKey: string,
+  ): Promise<ProjectionRow> {
+    const taskId = message.taskId ?? `t_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const row = await this.ticketWriter.dispatch({
+      taskId,
+      workerId: binding.agentId,
+      title: message.text.slice(0, 60),
+      scope: message.text.slice(0, 500),
+      threadKey: peerKey,
+      originTriggerId: message.id,
+    });
+    await this.tasksProjection.update(
+      taskId,
+      {},
+      {
+        effects: [
+          {
+            kind: "deliver",
+            key: `${taskId}:direct`,
+            payload: { message, workerId: binding.agentId },
+          },
+        ],
+      },
+    );
+    await this.drainTaskEffects();
+    return row;
+  }
+
+  /** 父壳汇总（§4.4 单点触发）：全部子票离开 working/queued 且无 person/* 时吐一条系统行 */
+  private async maybeEmitGroupSummary(taskId: string): Promise<void> {
+    const row = this.tasksProjection.get(taskId);
+    const groupKey = row?.groupKey;
+    if (!groupKey || this.emittedGroups.has(groupKey)) return;
+    const siblings = this.tasksProjection.list().filter((r) => r.groupKey === groupKey);
+    if (!shouldEmitSummary(siblings)) return;
+    this.emittedGroups.add(groupKey);
+    const ready = siblings.filter((r) => r.stage === "idle" || r.stage === "closed").length;
+    const failed = siblings.filter((r) => r.stage === "failed").length;
+    await this.chats.append(
+      { key: "router", title: "总管", kind: "task" },
+      {
+        id: randomUUID(),
+        at: Date.now(),
+        dir: "in",
+        text: `并行任务汇总：${siblings.length} 个子票全部离开执行（${ready} 就绪 / ${failed} 失败）`,
+        triggerKind: "system",
+        // G31：前端 YuyiChatMessage 只认 kind=system（triggerKind 全仓零读取、无映射）
+        kind: "system",
+      },
+    );
+    // v3 G4（§4.4）：全部子票 ended 时父壳自动撤组（不关子票）
+    for (const sibling of siblings) {
+      const updated = await this.tasksProjection.update(sibling.taskId, { groupKey: undefined });
+      this.emitTaskEvent(updated);
+    }
+  }
+
   async stop(): Promise<void> {
     if (this.inboxPollTimer) clearInterval(this.inboxPollTimer);
+    if (this.taskReconcileTimer) clearInterval(this.taskReconcileTimer);
+    for (const timer of this.deliverRetryTimers.values()) clearTimeout(timer);
+    this.deliverRetryTimers.clear();
+    await this.tasksProjection?.flushSnapshot().catch(() => {});
     if (this.stateTimer) {
       clearInterval(this.stateTimer);
       this.stateTimer = null;
@@ -1407,23 +1936,6 @@ export class YuyiService {
    * 挂点：deliverToAgent（入向）与 sendFromBinding 调用侧（出向）。
    */
   /** 旁观对端快照：入向=发送方 / 出向=收件目标（canonical agentId:name / 裸名） */
-  private observePeerOf(
-    message: YuyiMessage,
-    dir: "in" | "out",
-  ): { key: string; title: string; from: Record<string, unknown> } {
-    if (dir === "out") {
-      const target = message.to?.target ?? "";
-      return { key: this.peerKeyOfTarget(target), title: target || "未知", from: {} };
-    }
-    const from = message.from ?? {};
-    return {
-      key: this.peerKeyOfFrom(from),
-      title: from.ownerUsername || from.name || from.device || "未知",
-      from: from as unknown as Record<string, unknown>,
-    };
-  }
-
-  /** Owner 直发 dogfood 归组（observeAgentTraffic 的 owner 分支：复杂度拆分） */
   private async observeOwnerDirectIntoChat(message: YuyiMessage): Promise<void> {
     if (!this.chats) return;
     // Owner 直发 dogfood（设计 §5「我 ↔ 本机 Agent」）：from.role=owner 的入向
@@ -1469,43 +1981,26 @@ export class YuyiService {
   }
 
   private async observeAgentTraffic(
-    binding: YuyiBinding,
+    _binding: YuyiBinding,
     message: YuyiMessage,
     dir: "in" | "out",
   ): Promise<void> {
     if (!this.chats) return;
     try {
-      const other = this.observePeerOf(message, dir);
+      // v3：旁观流量挂关联工单 context（note 事件，授予新权限为零）；
+      // closed 票不挂（core 会拒收，且 §3.1 不唤醒 ended 票）
+      const projection = message.taskId ? this.tasksProjection?.get(message.taskId) : undefined;
+      if (message.taskId && projection && projection.stage !== "closed") {
+        appendTaskRecord(message.taskId, {
+          kind: "note",
+          text: `[旁观${dir}] ${(message.text ?? "").slice(0, 200)}`,
+        });
+      }
       await this.observeOwnerDirectIntoChat(message);
-      return;
-      await this.chats.append(
-        {
-          key: `observe:${binding.agentId}:${other.key}`,
-          title: `${binding.name} ↔ ${other.title}`,
-          kind: "observe",
-          role: message.from?.role ?? "agent",
-        },
-        {
-          id: randomUUID(),
-          at: message.time ?? Date.now(),
-          dir,
-          text: message.text ?? "",
-          from: {
-            ...(dir === "in" ? other.from : { name: binding.name, agentId: binding.agentId }),
-          },
-          hubId: message.id,
-          ...(message.replyTo ? { replyTo: message.replyTo } : {}),
-          ...(message.taskId ? { taskId: message.taskId } : {}),
-        },
-      );
+      // G26：删除 return 后的不可达死代码（observe peer 追加从未执行）
     } catch {
       // 旁观是尽力而为：不影响投递/发送主流程
     }
-  }
-
-  /** 由 to.target 推旁观对端 key（canonical/裸名统一小写归组） */
-  private peerKeyOfTarget(target: string): string {
-    return target.trim().toLowerCase() || "unknown";
   }
 
   private async recordInjectionEvent(
@@ -1599,8 +2094,16 @@ export class YuyiService {
       }
       if (message.expectReply) {
         // 快速受理后注入仍在进行（agent 懒加载/冷启动）——autoReply 必须等
-        // 注入 settle（agent 实体就位）再启动，否则 waitForAgentRunStart 找不到实体
-        void injection.then((r) => {
+        // 注入 settle（agent 实体就位）再启动，否则 waitForAgentRunStart 找不到实体。
+        // 但 injection 可能因 provider 秒败（如 401）永不 settle——15s 兜底按已注入对待，
+        // 启动 autoReply（幂等：后续 injection settle 不再触发第二份；收敛交给
+        // waitForRunStart 超时与死亡收敛看门狗，Report 三态如实落）
+        void Promise.race([
+          injection,
+          new Promise<{ ok: true; detail: undefined }>((resolve) =>
+            setTimeout(() => resolve({ ok: true, detail: undefined }), 15_000),
+          ),
+        ]).then((r) => {
           if (r.ok) return this.autoReply(binding, message);
           this.logger.warn(
             { detail: r.detail, paseoAgentId: binding.paseoAgentId },
@@ -1618,23 +2121,77 @@ export class YuyiService {
     const manager = this.opts.agentManager;
     const link = this.link;
     const config = this.cachedConfig;
+    let lastReplyText = "";
+    let permissionQuestion: string | undefined;
+    const taskId = message.taskId;
     await runAgentTurn({
       waitForRunStart: async () => {
         this.logger.info({ replyTo: message.id }, "Yuyi auto-reply wait start");
-        await waitForAgentRunStartWithTimeout(manager, binding.paseoAgentId);
+        try {
+          await waitForAgentRunStartWithTimeout(manager, binding.paseoAgentId);
+        } catch (error) {
+          if (taskId) {
+            const report = normalizeRunStartTimeout();
+            await this.ticketWriter.applyReport(
+              taskId,
+              {
+                workerId: binding.agentId,
+                kind: report.kind,
+                text: report.text,
+                cause: report.cause,
+              },
+              this.reportFacts(taskId, "failed", report.cause),
+            );
+            await this.drainTaskEffects();
+          }
+          throw error;
+        }
       },
       waitForFinish: async () => {
-        const wait = await manager.waitForAgentEvent(binding.paseoAgentId, { waitForActive: true });
+        // 死亡收敛看门狗：turn 秒败（如 401）时 pendingForegroundRun 泄漏会让 waitForAgentEvent
+        // 的 waitForActive 分支永挂（replay 无 busy/foregroundTurn → hasStarted 恒 false）。
+        // 只在快照确认「非 busy 且无 foreground turn」时提前返回——活着的 run（running）不触发，不伪状态。
+        const deadWatch = (async () => {
+          for (;;) {
+            await new Promise((r) => setTimeout(r, 30_000));
+            const agent = this.opts.agentManager.getAgent(binding.paseoAgentId);
+            this.logger.info(
+              {
+                taskId,
+                lifecycle: agent?.lifecycle,
+                foregroundTurn: agent?.activeForegroundTurnId ?? null,
+              },
+              "Yuyi dead-watch tick",
+            );
+            if (!agent) return { status: "error" as const, permission: null, lastMessage: null };
+            if (
+              agent.lifecycle !== "running" &&
+              agent.lifecycle !== "initializing" &&
+              !agent.activeForegroundTurnId
+            ) {
+              this.logger.info({ taskId, lifecycle: agent.lifecycle }, "Yuyi dead-watch fired");
+              return { status: agent.lifecycle, permission: null, lastMessage: null };
+            }
+          }
+        })();
+        const wait = await Promise.race([
+          manager.waitForAgentEvent(binding.paseoAgentId, { waitForActive: true }),
+          deadWatch,
+        ]);
         this.logger.info(
           { status: wait.status, permission: Boolean(wait.permission) },
           "Yuyi auto-reply wait done",
         );
         if (wait.permission) {
+          permissionQuestion = String(
+            (wait.permission as { prompt?: string }).prompt ?? "权限请求",
+          );
           try {
             await this.approvals.request({
               agentId: binding.paseoAgentId,
               fromAgentId: binding.agentId,
               permission: wait.permission,
+              taskId,
               send: async (input) => {
                 if (!link) return { ok: false, detail: "yuyi hub offline" };
                 return link.requestApproval(binding, input);
@@ -1647,18 +2204,129 @@ export class YuyiService {
         return wait;
       },
       sendStarted: async () => {
-        if (!link) throw new Error("yuyi hub offline");
-        await link.sendTurnStarted(binding, { replyTo: message.id, taskId: message.taskId });
+        // F6/Outbox：Hub turn 帧是跨设备通道（生产 Hub 未部署时不存在）——尽力而为，本机 Assignment truth 不依赖它
+        if (link) {
+          await link
+            .sendTurnStarted(binding, { replyTo: message.id, taskId: message.taskId })
+            .catch((error) =>
+              this.logger.debug(
+                { err: String(error), replyTo: message.id },
+                "turn-started frame skipped (hub unsupported/offline)",
+              ),
+            );
+        }
+        if (taskId) {
+          await this.ticketWriter.applyTurn(
+            taskId,
+            { workerId: binding.agentId, replyTo: message.id, state: "running" },
+            this.reportFacts(taskId, "ready"),
+          );
+          await this.tasksProjection.update(taskId, {
+            lastTurnAt: Date.now(),
+            stalledAt: undefined,
+          });
+        }
       },
       sendFinished: async (outcome) => {
-        if (!link) throw new Error("yuyi hub offline");
-        await link.sendTurnFinished(binding, {
-          replyTo: message.id,
-          taskId: message.taskId,
-          outcome,
-        });
+        // 同上：先尽力发 Hub 帧，本机 Report/Assignment 闭环无条件落
+        if (link) {
+          await link
+            .sendTurnFinished(binding, {
+              replyTo: message.id,
+              taskId: message.taskId,
+              outcome,
+            })
+            .catch((error) =>
+              this.logger.debug(
+                { err: String(error), replyTo: message.id },
+                "turn-finished frame skipped (hub unsupported/offline)",
+              ),
+            );
+        }
+        if (taskId) {
+          await this.ticketWriter.applyTurn(
+            taskId,
+            { workerId: binding.agentId, replyTo: message.id, state: "ended", outcome },
+            this.reportFacts(taskId, "ready"),
+          );
+          const report = normalizeTurnOutcome({
+            outcome,
+            replyText: lastReplyText,
+            permissionQuestion,
+          });
+          await this.ticketWriter.applyReport(
+            taskId,
+            {
+              workerId: binding.agentId,
+              kind: report.kind,
+              text: report.text,
+              cause: report.cause,
+              question: report.question,
+            },
+            this.reportFacts(taskId, report.kind, report.cause),
+          );
+          await this.tasksProjection.update(taskId, { lastTurnAt: Date.now() });
+          await this.drainTaskEffects();
+          await this.maybeEmitGroupSummary(taskId);
+        }
       },
       sendReply: async (text) => {
+        lastReplyText = text;
+        // v3 派单（taskId 存在 = daemon 本地直投 Worker）：回信直接落本地会话
+        // （Router 摘要/任务会话/直连，按投影 threadKey 分流），不经 Hub——
+        // 派单 Trigger 本身没走 Hub，回信 replyTo 必被「防伪造关联」拒绝。
+        // Report 闭环（applyReport）独立于此已落；此处只做会话可见性。
+        if (taskId && this.chats) {
+          const projection = this.tasksProjection.get(taskId);
+          const localReply: YuyiMessage = {
+            id: `yuyidesk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+            mode: "notify",
+            text,
+            from: {
+              device: config?.device ?? "local",
+              agentId: binding.agentId,
+              sessionID: `${binding.name}:${binding.paseoAgentId}`,
+              name: binding.name,
+            },
+            to: { target: replyTarget(message) },
+            time: Date.now(),
+            replyTo: message.id,
+            taskId,
+          };
+          void this.observeAgentTraffic(binding, localReply, "out");
+          // ChatMessage 构造照 828 行 Hub 入向同款（不硬 cast）
+          const chatMsg: ChatMessage = {
+            id: localReply.id,
+            at: localReply.time,
+            dir: "in",
+            text: localReply.text,
+            from: localReply.from as unknown as Record<string, unknown>,
+            hubId: localReply.id,
+            ...(localReply.replyTo ? { replyTo: String(localReply.replyTo) } : {}),
+            taskId,
+            triggerKind: "report",
+          };
+          if (projection?.threadKey === "router") {
+            // 规则 2：Router 派单票 → 任务会话 + Router 摘要（与 Hub 入向 drain 同构）
+            await this.chats.appendTaskMessage(chatMsg);
+            await this.chats.append(
+              { key: "router", title: "总管", kind: "task" },
+              { ...chatMsg, kind: "system" },
+            );
+          } else {
+            // 规则 1：Direct 票 → 直连会话 + 任务会话
+            await this.chats.append(
+              { key: `${binding.agentId}:${binding.name}`, title: binding.name, kind: "agent" },
+              chatMsg,
+            );
+            await this.chats.appendTaskMessage(chatMsg);
+          }
+          this.logger.info(
+            { taskId, replyTo: message.id },
+            "Yuyi auto-reply landed locally (v3 dispatch)",
+          );
+          return { ok: true, detail: "delivered locally" };
+        }
         if (!link || !config) return { ok: false, detail: "yuyi hub offline" };
         const reply: YuyiMessage = {
           id: `yuyidesk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1690,21 +2358,6 @@ export class YuyiService {
       },
     });
   }
-}
-
-/** 伪群广播前置校验（broadcastAsOwner 复杂度拆分）：返回错误文案或 undefined */
-function validateBroadcastRequest(
-  title: string,
-  text: string,
-  taskId: string,
-  state: { connected: boolean; broadcastSupported: boolean },
-): string | undefined {
-  if (!state.connected) return "yuyi 链接未激活";
-  if (!state.broadcastSupported) return "Hub 不支持 owner-broadcast";
-  if (!title || !text || !taskId) return "任务标题、正文和 taskId 必填";
-  const current = taskView(taskId);
-  if (current?.closed || current?.archived) return "任务段已关闭或归档";
-  return undefined;
 }
 
 /** Owner 直发 ack → 结构化投递分类（UI v2 状态机 G2：daemon 一次判定） */

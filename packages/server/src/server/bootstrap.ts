@@ -839,6 +839,11 @@ export async function createPaseoDaemon(
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
       res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
       res.setHeader("Access-Control-Allow-Credentials", "true");
+      // WebView2/Chromium Private Network Access：公共 origin（tauri.localhost）
+      // 访问 loopback 的预检必须显式放行，否则 fetch 被浏览器拦截
+      if (req.headers["access-control-request-private-network"] === "true") {
+        res.setHeader("Access-Control-Allow-Private-Network", "true");
+      }
     }
     if (req.method === "OPTIONS") {
       res.status(204).end();
@@ -1570,6 +1575,14 @@ export async function createPaseoDaemon(
     const myName = typeof body.myName === "string" ? body.myName : undefined;
     if (!to || !text.trim()) {
       res.status(400).json({ error: "to 与 text 必填" });
+      return;
+    }
+    // v3：总管/任务会话走派单管线；直连 peer 保留 sendAsOwner 逃生门
+    if (to === "router" || to.startsWith("task:")) {
+      void yuyiService
+        .routeOwnerMessage({ to, text, myName })
+        .then((route) => res.json({ ok: true, route }))
+        .catch((error) => res.status(502).json({ error: String(error) }));
       return;
     }
     void yuyiService

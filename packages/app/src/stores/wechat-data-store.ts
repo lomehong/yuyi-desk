@@ -9,7 +9,10 @@ import {
   type YuyiStatus,
   type YuyiTurnProjection,
 } from "@/yuyi/api";
-import { streamChatEvents, type YuyiChatEvent } from "@/yuyi/chat-events";
+import { streamChatEvents, type YuyiChatEvent, type YuyiTaskEvent } from "@/yuyi/chat-events";
+import { notifyTaskStage } from "@/yuyi/task-notify";
+import { catchUpTasks } from "@/stores/wechat-task-store";
+import { topLevelModeStore } from "@/stores/wechat-mode-store";
 
 export interface WeChatDataSnapshot {
   conversations: YuyiChatEntry[];
@@ -52,6 +55,33 @@ function emit(): void {
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+/** 共享轮询节拍订阅（v3 §6.6：task store 列表快照随同一定时器，SSE 活跃 60s 退避） */
+export type WeChatPollListener = (client: YuyiClient, key: string) => void;
+const pollListeners = new Set<WeChatPollListener>();
+
+export function registerWeChatPollListener(listener: WeChatPollListener): () => void {
+  pollListeners.add(listener);
+  return () => {
+    pollListeners.delete(listener);
+  };
+}
+
+/** SSE task 事件按 kind 分流注册位（task 事件只刷 task store，不进 chat 快照） */
+const taskEventHandlers = new Map<string, Set<(event: YuyiTaskEvent) => void>>();
+
+export function registerWeChatTaskEventHandler(
+  key: string,
+  handler: (event: YuyiTaskEvent) => void,
+): () => void {
+  const handlers = taskEventHandlers.get(key) ?? new Set();
+  handlers.add(handler);
+  taskEventHandlers.set(key, handlers);
+  return () => {
+    handlers.delete(handler);
+    if (handlers.size === 0) taskEventHandlers.delete(key);
+  };
 }
 
 function snapshotFor(key: string): WeChatDataSnapshot {
@@ -104,6 +134,7 @@ export async function refreshWeChatData(): Promise<void> {
       turnsByReplyTo: previous.turnsByReplyTo,
     });
     emit();
+    for (const listener of pollListeners) listener(client, key);
   })();
   inflight = request;
   void request.finally(() => {
@@ -166,6 +197,14 @@ async function runEventStream(streamGeneration: number): Promise<void> {
           if (streamGeneration === generation && key === activeKey)
             applyWeChatChatEvent(key, event);
         },
+        onTaskEvent: (event) => {
+          if (streamGeneration !== generation || key !== activeKey) return;
+          const selected = topLevelModeStore.getPeer();
+          notifyTaskStage(event, {
+            viewing: selected?.kind === "task" && selected.taskId === event.taskId,
+          });
+          for (const handler of taskEventHandlers.get(key) ?? []) handler(event);
+        },
       });
       eventActive = false;
     } catch {
@@ -173,6 +212,10 @@ async function runEventStream(streamGeneration: number): Promise<void> {
     }
     if (controller.signal.aborted || streamGeneration !== generation) continue;
     await waitForEventRetry(controller.signal);
+    // G19（§5.3）：重连前按 seq 游标补投 task 事件（chat 侧沿用 v2 ack-update/轮询兜底）
+    if (activeClient && activeKey) {
+      await catchUpTasks(activeClient, activeKey).catch(() => {});
+    }
   }
 }
 

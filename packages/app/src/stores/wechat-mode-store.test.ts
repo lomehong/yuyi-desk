@@ -5,7 +5,13 @@ describe("wechat selected peer persistence", { timeout: 30_000 }, () => {
   it("restores the selected peer after a module reload and clears it on deselection", async () => {
     window.localStorage.removeItem("yuyi:wechat-selected-peer");
     const store = await import("./wechat-mode-store");
-    const peer = { serverId: "host-1", key: "agent-1:workspace", title: "Builder", kind: "agent" };
+    const peer = {
+      kind: "peer" as const,
+      serverId: "host-1",
+      key: "agent-1:workspace",
+      title: "Builder",
+      peerKind: "agent" as const,
+    };
 
     store.topLevelModeStore.selectPeer(peer);
     expect(window.localStorage.getItem("yuyi:wechat-selected-peer")).toContain("host-1");
@@ -16,6 +22,40 @@ describe("wechat selected peer persistence", { timeout: 30_000 }, () => {
 
     reloaded.topLevelModeStore.selectPeer(null);
     expect(window.localStorage.getItem("yuyi:wechat-selected-peer")).toBeNull();
+  });
+
+  it("migrates a legacy v2 {key,title,kind} persisted selection to the peer branch", async () => {
+    window.localStorage.setItem(
+      "yuyi:wechat-selected-peer",
+      JSON.stringify({ key: "agent-1:workspace", title: "Builder", kind: "agent", serverId: "h" }),
+    );
+    vi.resetModules();
+    const store = await import("./wechat-mode-store");
+    expect(store.topLevelModeStore.getPeer()).toEqual({
+      kind: "peer",
+      key: "agent-1:workspace",
+      title: "Builder",
+      peerKind: "agent",
+      serverId: "h",
+    });
+    window.localStorage.removeItem("yuyi:wechat-selected-peer");
+  });
+
+  it("migrates a legacy task-thread selection to the task branch and keeps router selectable", async () => {
+    window.localStorage.setItem(
+      "yuyi:wechat-selected-peer",
+      JSON.stringify({ key: "task:t_9", title: "任务", kind: "task" }),
+    );
+    vi.resetModules();
+    const store = await import("./wechat-mode-store");
+    expect(store.topLevelModeStore.getPeer()).toEqual({ kind: "task", taskId: "t_9" });
+
+    store.topLevelModeStore.selectPeer({ kind: "router" });
+    expect(store.topLevelModeStore.getPeer()).toEqual({ kind: "router" });
+    expect(store.selectionKey({ kind: "router" })).toBe("router");
+    expect(store.selectionKey({ kind: "task", taskId: "t_9" })).toBe("task:t_9");
+    expect(store.selectionKey({ kind: "peer", key: "a:b", title: "B" })).toBe("a:b");
+    window.localStorage.removeItem("yuyi:wechat-selected-peer");
   });
 });
 

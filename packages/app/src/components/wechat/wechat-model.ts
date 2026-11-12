@@ -1,4 +1,10 @@
-import type { YuyiChatEntry, YuyiPeersEntry, YuyiStatus } from "@/yuyi/api";
+import type {
+  YuyiChatEntry,
+  YuyiPeersEntry,
+  YuyiProjectionRow,
+  YuyiStatus,
+  YuyiTaskStage,
+} from "@/yuyi/api";
 
 export interface AgentConversationRow {
   agentId: string;
@@ -252,4 +258,69 @@ export function moveDirectoryCursor(
   const currentIndex = keys.indexOf(currentKey ?? "");
   if (currentIndex < 0) return delta > 0 ? keys[0]! : keys[keys.length - 1]!;
   return keys[(currentIndex + delta + keys.length) % keys.length]!;
+}
+
+/** v3 §6.3 阶段徽章 → v2 令牌系（amber/danger/accent/surface 灰） */
+export type StageBadgeTone = "amber" | "danger" | "accent" | "surface";
+
+export function stageBadgeTone(stage: YuyiTaskStage): StageBadgeTone {
+  switch (stage) {
+    case "person/answer":
+    case "person/review":
+      return "amber";
+    case "person/blocked":
+    case "failed":
+      return "danger";
+    case "working":
+    case "queued":
+      return "accent";
+    case "idle":
+    case "closed":
+      return "surface";
+  }
+}
+
+/** v3 §6.1 排序：person/* 与 failed 置顶 → working/queued → idle → closed，同级按时间降序 */
+export function taskStageRank(stage: YuyiTaskStage): number {
+  if (stage.startsWith("person/") || stage === "failed") return 0;
+  if (stage === "working" || stage === "queued") return 1;
+  if (stage === "idle") return 2;
+  return 3;
+}
+
+export function taskRowTime(row: YuyiProjectionRow): number {
+  const reportAt = row.reports?.at(-1)?.at ?? 0;
+  return Math.max(
+    row.createdAt,
+    row.endedAt ?? 0,
+    row.closedAt ?? 0,
+    row.lastTurnAt ?? 0,
+    reportAt,
+  );
+}
+
+export function sortTaskRows(rows: readonly YuyiProjectionRow[]): YuyiProjectionRow[] {
+  return [...rows].sort(
+    (left, right) =>
+      taskStageRank(left.stage) - taskStageRank(right.stage) ||
+      taskRowTime(right) - taskRowTime(left),
+  );
+}
+
+/** 任务行头像堆叠：按 Assignment 出现序去重的执行者 */
+export function taskRowWorkers(row: YuyiProjectionRow): string[] {
+  return [...new Set((row.assignments ?? []).map((assignment) => assignment.workerId))];
+}
+
+/** v3 §6.1 规则 3：总管行未读 = Router Thread 未读 + Router 派单票 person/answer 问题卡数（Direct 票问题卡归直连行） */
+export function routerUnreadCount(
+  conversations: readonly YuyiChatEntry[],
+  rows: readonly YuyiProjectionRow[],
+): number {
+  const threadUnread =
+    conversations.find((conversation) => conversation.peer.key === "router")?.unread ?? 0;
+  const questionCards = rows.filter(
+    (row) => row.stage === "person/answer" && row.threadKey === "router",
+  ).length;
+  return threadUnread + questionCards;
 }

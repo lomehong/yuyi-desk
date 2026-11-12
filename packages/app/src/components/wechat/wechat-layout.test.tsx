@@ -35,14 +35,40 @@ vi.mock("lucide-react-native", () => {
     ChevronDown: Icon,
     ChevronLeft: Icon,
     ChevronRight: Icon,
+    CircleOff: Icon,
+    Copy: Icon,
     Eye: Icon,
+    LayoutGrid: Icon,
+    MessageCircle: Icon,
     MessageSquarePlus: Icon,
     MoreHorizontal: Icon,
     RefreshCw: Icon,
+    Reply: Icon,
     Search: Icon,
     Users: Icon,
   };
 });
+
+vi.mock("@/stores/wechat-task-store", () => ({
+  useWeChatTasks: () => ({
+    rows: [],
+    badges: null,
+    loaded: true,
+    error: null,
+    refresh: async () => {},
+  }),
+  useTaskConversation: () => ({
+    row: null,
+    messages: [],
+    loaded: true,
+    error: null,
+    actionError: null,
+    refresh: async () => {},
+    answer: async () => ({ ok: true }),
+    reassign: async () => ({ ok: true }),
+    close: async () => ({ ok: true }),
+  }),
+}));
 
 const wechatLoadState = vi.hoisted(() => ({ loaded: false, error: null as string | null }));
 
@@ -156,7 +182,12 @@ describe("WeChatMain keyboard integration", () => {
   });
 
   it("moves to the next non-observed conversation", () => {
-    topLevelModeStore.selectPeer({ key: "agent-1:one", title: "One", kind: "agent" });
+    topLevelModeStore.selectPeer({
+      kind: "peer",
+      key: "agent-1:one",
+      title: "One",
+      peerKind: "agent",
+    });
     renderMain();
 
     let handled = false;
@@ -164,7 +195,8 @@ describe("WeChatMain keyboard integration", () => {
       handled = dispatcher.current?.dispatch({ id: "wechat.conv.next", scope: "sidebar" }) ?? false;
     });
     expect(handled).toBe(true);
-    expect(topLevelModeStore.getPeer()?.key).toBe("agent-2:two");
+    const next = topLevelModeStore.getPeer();
+    expect(next?.kind === "peer" ? next.key : undefined).toBe("agent-2:two");
     expect(screen.getByText("Two")).toBeTruthy();
   });
 
@@ -219,13 +251,19 @@ describe("WeChatMain keyboard integration", () => {
   });
 
   it("keeps the selected peer when the latest host load failed", () => {
-    topLevelModeStore.selectPeer({ key: "stale:unknown", title: "Stale", kind: "agent" });
+    topLevelModeStore.selectPeer({
+      kind: "peer",
+      key: "stale:unknown",
+      title: "Stale",
+      peerKind: "agent",
+    });
     wechatLoadState.loaded = true;
     wechatLoadState.error = "wechat.errorConnection";
 
     renderMain();
 
-    expect(topLevelModeStore.getPeer()?.key).toBe("stale:unknown");
+    const kept = topLevelModeStore.getPeer();
+    expect(kept?.kind === "peer" ? kept.key : undefined).toBe("stale:unknown");
   });
 
   it("shows a notified approval on the welcome screen without a selected Agent", () => {

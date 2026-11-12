@@ -57,6 +57,10 @@ export type KeyboardActionId =
   | "wechat.escape"
   | "wechat.conv.next"
   | "wechat.conv.prev"
+  | "wechat.conv.open"
+  | "wechat.contact-router"
+  | "wechat.question.next"
+  | "wechat.question.prev"
   | "mode.workbench"
   | "mode.wechat"
   // Command-center only: no keybind, so these are absent from route-shortcut.ts.
@@ -122,6 +126,10 @@ export type KeyboardActionDefinition =
   | { id: "wechat.escape"; scope: KeyboardActionScope }
   | { id: "wechat.conv.next"; scope: KeyboardActionScope }
   | { id: "wechat.conv.prev"; scope: KeyboardActionScope }
+  | { id: "wechat.conv.open"; scope: KeyboardActionScope }
+  | { id: "wechat.contact-router"; scope: KeyboardActionScope }
+  | { id: "wechat.question.next"; scope: KeyboardActionScope }
+  | { id: "wechat.question.prev"; scope: KeyboardActionScope }
   | { id: "mode.workbench"; scope: KeyboardActionScope }
   | { id: "mode.wechat"; scope: KeyboardActionScope }
   | { id: "workspace.rename"; scope: KeyboardActionScope }

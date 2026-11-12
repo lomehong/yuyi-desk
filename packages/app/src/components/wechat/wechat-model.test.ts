@@ -156,3 +156,89 @@ describe("moveDirectoryCursor", () => {
     expect(moveDirectoryCursor(groups, "agent-1:one", -1)).toBe("agent-1:two");
   });
 });
+
+describe("v3 task sidebar model", () => {
+  function taskRow(
+    taskId: string,
+    stage: import("@/yuyi/api").YuyiTaskStage,
+    at: number,
+    extra: Partial<import("@/yuyi/api").YuyiProjectionRow> = {},
+  ): import("@/yuyi/api").YuyiProjectionRow {
+    return { taskId, stage, seq: 1, createdAt: at, ...extra };
+  }
+
+  it("sorts person/* and failed above working/queued above idle, time-descending within a rank", async () => {
+    const { sortTaskRows } = await import("./wechat-model");
+    const rows = [
+      taskRow("idle-old", "idle", 10),
+      taskRow("working", "working", 50),
+      taskRow("answer", "person/answer", 20),
+      taskRow("failed", "failed", 30),
+      taskRow("queued", "queued", 40),
+      taskRow("idle-new", "idle", 60),
+      taskRow("review", "person/review", 5),
+      taskRow("closed", "closed", 90),
+    ];
+    expect(sortTaskRows(rows).map((row) => row.taskId)).toEqual([
+      "failed",
+      "answer",
+      "review",
+      "working",
+      "queued",
+      "idle-new",
+      "idle-old",
+      "closed",
+    ]);
+  });
+
+  it("maps stages to the v2 token families without hardcoding colors", async () => {
+    const { stageBadgeTone } = await import("./wechat-model");
+    expect(stageBadgeTone("person/answer")).toBe("amber");
+    expect(stageBadgeTone("person/review")).toBe("amber");
+    expect(stageBadgeTone("person/blocked")).toBe("danger");
+    expect(stageBadgeTone("failed")).toBe("danger");
+    expect(stageBadgeTone("working")).toBe("accent");
+    expect(stageBadgeTone("queued")).toBe("accent");
+    expect(stageBadgeTone("idle")).toBe("surface");
+    expect(stageBadgeTone("closed")).toBe("surface");
+  });
+
+  it("counts router unread as thread unread plus router-ticket answer cards only", async () => {
+    const { routerUnreadCount } = await import("./wechat-model");
+    const conversations = [
+      {
+        peer: { key: "router", title: "总管", kind: "task" as const },
+        lastAt: 1,
+        lastText: "",
+        unread: 2,
+      },
+      {
+        peer: { key: "agent-1:one", title: "One", kind: "agent" as const },
+        lastAt: 1,
+        lastText: "",
+        unread: 5,
+      },
+    ];
+    const rows = [
+      taskRow("t_router_q", "person/answer", 1, { threadKey: "router" }),
+      taskRow("t_direct_q", "person/answer", 1, { threadKey: "agent-1:one" }),
+      taskRow("t_review", "person/review", 1, { threadKey: "router" }),
+      taskRow("t_working", "working", 1, { threadKey: "router" }),
+    ];
+    expect(routerUnreadCount(conversations, rows)).toBe(3);
+    expect(routerUnreadCount([], rows)).toBe(1);
+  });
+
+  it("stacks assignment workers in order without duplicates and keeps rows unread-free", async () => {
+    const { taskRowWorkers } = await import("./wechat-model");
+    const row = taskRow("t_parallel", "working", 1, {
+      assignments: [
+        { workerId: "w_a", replyTo: "r1", state: "running" },
+        { workerId: "w_b", replyTo: "r2", state: "running" },
+        { workerId: "w_a", replyTo: "r3", state: "ended" },
+      ],
+    });
+    expect(taskRowWorkers(row)).toEqual(["w_a", "w_b"]);
+    expect(taskRowWorkers(taskRow("t_empty", "idle", 1))).toEqual([]);
+  });
+});

@@ -25,12 +25,16 @@ export function nextConversationKey(
   return keys[(current + delta + keys.length) % keys.length]!;
 }
 
+/** v3 §6.0 守卫按 kind 分派：router 恒真；task 以投影存在性判定；peer 沿用会话/目录查找 */
 export function isPeerStillAvailable(
   peer: WeChatSelectedPeer,
   conversations: YuyiChatEntry[],
   peers: YuyiPeersEntry[] | null,
   status: YuyiStatus | null,
+  tasks: ReadonlyArray<{ taskId: string }> = [],
 ): boolean {
+  if (peer.kind === "router") return true;
+  if (peer.kind === "task") return tasks.some((row) => row.taskId === peer.taskId);
   if (conversations.some((conversation) => conversation.peer.key === peer.key)) return true;
   for (const entry of peers ?? []) {
     for (const session of entry.sessions) {

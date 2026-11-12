@@ -21,7 +21,7 @@ import { WindowChromeRegion } from "@/utils/desktop-window";
 import { isYuyiTauriShell } from "@/yuyi/tauri-bridge";
 import { ModeSwitch } from "@/components/wechat/mode-switch";
 import { useKeyboardActionHandler } from "@/hooks/use-keyboard-action-handler";
-import { topLevelModeStore, wechatUiStore } from "@/stores/wechat-mode-store";
+import { peerToSelection, topLevelModeStore, wechatUiStore } from "@/stores/wechat-mode-store";
 import { useHosts } from "@/runtime/host-runtime";
 import { createYuyiClient, type YuyiChatEntry } from "@/yuyi/api";
 import { resolveNotificationTarget } from "@/yuyi/notification-route";
@@ -108,14 +108,14 @@ function useNotificationOpenRoute(): void {
           if (cancelled || !target) return undefined;
           topLevelModeStore.set("wechat");
           if (target.type === "task") {
-            topLevelModeStore.selectTask({
-              rootTaskId: target.rootTaskId,
-              title: target.title,
+            topLevelModeStore.selectPeer({
+              kind: "task",
+              taskId: target.rootTaskId,
               serverId: host.serverId,
             });
           } else if (target.type === "approval") {
             const peer = target.peerKey ? findPeerByKey(conversations, target.peerKey) : undefined;
-            if (peer) topLevelModeStore.selectPeer({ ...peer, serverId: host.serverId });
+            if (peer) topLevelModeStore.selectPeer(peerToSelection(peer, host.serverId));
             wechatUiStore.openApproval(target.approvalId);
           } else {
             topLevelModeStore.selectPeer({ ...target.peer, serverId: host.serverId });

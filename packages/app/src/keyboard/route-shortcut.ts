@@ -71,6 +71,10 @@ const PASSTHROUGH_DISPATCH: Record<string, KeyboardActionDefinition> = {
   "wechat.escape": { id: "wechat.escape", scope: "sidebar" },
   "wechat.conv.next": { id: "wechat.conv.next", scope: "sidebar" },
   "wechat.conv.prev": { id: "wechat.conv.prev", scope: "sidebar" },
+  "wechat.conv.open": { id: "wechat.conv.open", scope: "sidebar" },
+  "wechat.contact-router": { id: "wechat.contact-router", scope: "sidebar" },
+  "wechat.question.next": { id: "wechat.question.next", scope: "sidebar" },
+  "wechat.question.prev": { id: "wechat.question.prev", scope: "sidebar" },
   "mode.workbench": { id: "mode.workbench", scope: "global" },
   "mode.wechat": { id: "mode.wechat", scope: "global" },
 };
@@ -179,11 +183,11 @@ function routeSettingsToggle(ctx: ShortcutRoutingContext): ShortcutAction {
   return { kind: "router-back" };
 }
 
-/** 微信模式的动作改道（UI v2 快捷键）：返回改道结果或 undefined 走原路由 */
+/** 微信模式的动作改道（UI v2 快捷键 + v3 §6.7 Ctrl+N 联系总管）：返回改道结果或 undefined 走原路由 */
 function routeWeChatModeShortcut(input: ShortcutRoutingInput): ShortcutAction | undefined {
   const inWeChat = topLevelModeStore.get() === "wechat";
   if (input.action === "workspace.new" && inWeChat) {
-    return dispatch({ id: "wechat.new-chat", scope: "sidebar" });
+    return dispatch({ id: "wechat.contact-router", scope: "sidebar" });
   }
   if (input.action === "agent.interrupt" && inWeChat) {
     return dispatch({ id: "wechat.escape", scope: "sidebar" });

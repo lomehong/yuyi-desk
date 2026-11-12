@@ -17,7 +17,13 @@ const resolvePackageEntry = (packageName: string) => {
     : path.resolve(rootNodeModules, packageName);
 };
 
+// E:/F: junction：Node 对 __dirname 做 realpath(F:)，而 vitest root 默认取 process.cwd()(E:)，
+// 两者不一致会让 Vite 把 setupFiles 解析成 /@fs/F:/... 而加载失败（v3 审计 G2）。
+// 统一用 realpath 后的 cwd 作为 root 与 setupFiles 基准。
+const realCwd = fs.realpathSync(process.cwd());
+
 export default defineConfig({
+  root: realCwd,
   plugins: [
     {
       name: "markdown-wasm-commonjs-export",
@@ -87,7 +93,8 @@ export default defineConfig({
             "app.config.test.ts",
             "vitest-environment.test.ts",
           ],
-          setupFiles: [path.resolve(__dirname, "vitest.setup.ts")],
+          // 与 root 同源（realCwd），避免 E:/F: junction 下 /@fs/F:/... 与 root(E:) 不匹配
+          setupFiles: [path.resolve(realCwd, "vitest.setup.ts")],
           exclude: [...configDefaults.exclude, "e2e/**", "src/**/*.browser.{test,spec}.{ts,tsx}"],
         },
       },

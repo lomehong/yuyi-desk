@@ -27,6 +27,21 @@ function fakeClient(): YuyiClient {
     origin: "http://localhost",
     bearer: null,
     locateAgent: vi.fn(),
+    tasks: {
+      fetchTasks: vi.fn(async () => []),
+      fetchTaskDetail: vi.fn(async (_taskId: string) => ({}) as never),
+      fetchBadges: vi.fn(async () => ({ unread: 0, personOrFail: 0, stalled: 0 })),
+      closeTask: vi.fn(async (_taskId: string, _reason?: string) => ({
+        ok: false as const,
+        reason: "mock",
+      })),
+      reassignTask: vi.fn(async (_taskId: string, _workerId: string) => ({}) as never),
+      answerTask: vi.fn(async (_taskId: string, _input: { answer: string; action?: string }) => ({
+        ok: false as const,
+        reason: "mock",
+      })),
+    },
+    workers: { fetchWorkers: vi.fn(async () => []) },
     fetchStatus: status,
     fetchPeers: peers,
     fetchInbox: vi.fn(),

@@ -100,27 +100,17 @@ describe("chat management routes", () => {
     expect(service.taskSnapshot).toHaveBeenCalledWith("task_child");
   });
 
-  it("validates broadcasts and returns task messages by root", async () => {
+  it("retires the pseudo-group broadcast route and returns task messages by root", async () => {
+    // v3：伪群废除——/chat/broadcast 不再存在（并行派单取代）
     expect(
       (
         await fetch(`${origin}/api/yuyi/chat/broadcast`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: "", text: "正文", taskId: "task_root" }),
+          body: JSON.stringify({ title: "任务", text: "正文", taskId: "task_root" }),
         })
       ).status,
-    ).toBe(400);
-    const broadcast = await fetch(`${origin}/api/yuyi/chat/broadcast`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "任务", text: "正文", taskId: "task_root" }),
-    });
-    expect(broadcast.status).toBe(200);
-    expect(service.broadcastAsOwner).toHaveBeenCalledWith({
-      title: "任务",
-      text: "正文",
-      taskId: "task_root",
-    });
+    ).toBe(404);
 
     const messages = await fetch(`${origin}/api/yuyi/task/messages?root=task_root`);
     expect(messages.status).toBe(200);

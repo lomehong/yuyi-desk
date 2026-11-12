@@ -69,7 +69,15 @@ describe("Agent 微信 shortcuts", () => {
       routeKeyboardShortcut({ action: "workspace.new", payload: null }, routingContext),
     ).toEqual({
       kind: "dispatch",
-      action: { id: "wechat.new-chat", scope: "sidebar" },
+      action: { id: "wechat.contact-router", scope: "sidebar" },
     });
+  });
+
+  it("binds Enter to open and arrow keys to question-card cursor outside editable surfaces", () => {
+    expect(match(event("Enter"))?.action).toBe("wechat.conv.open");
+    expect(match(event("ArrowDown"))?.action).toBe("wechat.question.next");
+    expect(match(event("ArrowUp"))?.action).toBe("wechat.question.prev");
+    expect(match(event("Enter"), "message-input")?.action).toBe("message-input.action");
+    expect(match(event("ArrowDown"), "message-input")).toBeNull();
   });
 });

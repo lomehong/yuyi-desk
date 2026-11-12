@@ -12,11 +12,13 @@ export interface WeChatMessageSearchResult {
 
 export interface WeChatSearchSnapshot {
   results: WeChatMessageSearchResult[];
+  /** v3 G22（§6.5⑥）：任务维度命中（标题 + 派单理由） */
+  tickets: Array<{ taskId: string; title?: string; stage: string }>;
   loading: boolean;
   error: string | null;
 }
 
-const EMPTY: WeChatSearchSnapshot = { results: [], loading: false, error: null };
+const EMPTY: WeChatSearchSnapshot = { results: [], tickets: [], loading: false, error: null };
 const snapshots = new Map<string, WeChatSearchSnapshot>();
 
 export function useWeChatMessageSearch(
@@ -62,7 +64,13 @@ export function useWeChatMessageSearch(
             signal: abort.signal,
           });
           if (cancelled) return;
-          const next = { results: response.results, loading: false, error: null };
+          // v3 G22：消费服务端 tickets（此前被类型层丢弃）
+          const next = {
+            results: response.results,
+            tickets: response.tickets ?? [],
+            loading: false,
+            error: null,
+          };
           snapshots.set(snapshotKey, next);
           setSnapshot(next);
         } catch (error: unknown) {

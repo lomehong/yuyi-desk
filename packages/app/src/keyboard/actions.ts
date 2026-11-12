@@ -60,6 +60,10 @@ export type KeyboardActionId =
   | "wechat.escape"
   | "wechat.conv.next"
   | "wechat.conv.prev"
+  | "wechat.conv.open"
+  | "wechat.contact-router"
+  | "wechat.question.next"
+  | "wechat.question.prev"
   | "mode.workbench"
   | "mode.wechat"
   | "message-input.action";

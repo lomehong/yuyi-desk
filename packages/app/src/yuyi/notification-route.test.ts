@@ -12,7 +12,7 @@ describe("resolveNotificationPeer", () => {
           unread: 1,
         },
       ]),
-    ).toEqual({ key: "agent-1:workspace-a", title: "Builder", kind: "agent" });
+    ).toEqual({ kind: "peer", key: "agent-1:workspace-a", title: "Builder", peerKind: "agent" });
   });
 
   it("rejects an unknown peer instead of opening a stale or fabricated conversation", () => {

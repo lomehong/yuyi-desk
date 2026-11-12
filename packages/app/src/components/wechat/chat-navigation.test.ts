@@ -41,10 +41,21 @@ describe("chat navigation", () => {
     const peers: YuyiPeersEntry[] = [
       { device: "dev", agentId: "agent-1", sessions: [{ sessionID: "raw", name: "new" }] },
     ];
-    const selected = { key: "agent-1:new", title: "New", kind: "agent" };
+    const selected = { kind: "peer" as const, key: "agent-1:new", title: "New" };
 
     expect(isPeerStillAvailable(selected, [], peers, null)).toBe(true);
     expect(isPeerStillAvailable(selected, [row("agent-1:new")], [], null)).toBe(true);
     expect(isPeerStillAvailable({ ...selected, key: "stale:old" }, [], peers, null)).toBe(false);
+  });
+
+  it("keeps the router selection available regardless of conversation state", () => {
+    expect(isPeerStillAvailable({ kind: "router" }, [], null, null)).toBe(true);
+  });
+
+  it("guards a task selection by projection existence, not conversation rows", () => {
+    const selected = { kind: "task" as const, taskId: "t_1" };
+    expect(isPeerStillAvailable(selected, [row("task:t_1")], [], null, [])).toBe(false);
+    expect(isPeerStillAvailable(selected, [], null, null, [{ taskId: "t_1" }])).toBe(true);
+    expect(isPeerStillAvailable(selected, [], null, null, [{ taskId: "t_other" }])).toBe(false);
   });
 });

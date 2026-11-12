@@ -19,7 +19,12 @@ import { AgentChatScreen } from "@/screens/agent-chat-screen";
 import { useKeyboardActionHandler } from "@/hooks/use-keyboard-action-handler";
 import { useHosts } from "@/runtime/host-runtime";
 import { useHostRouteServerId } from "@/navigation/host-route-context";
-import { createYuyiClient, type YuyiChatEntry, type YuyiClient } from "@/yuyi/api";
+import {
+  createYuyiClient,
+  type YuyiChatEntry,
+  type YuyiClient,
+  type YuyiProjectionRow,
+} from "@/yuyi/api";
 import {
   useDirectoryFilter,
   useDirectoryOpen,
@@ -28,18 +33,23 @@ import {
   usePeerMuted,
   useSearchFocusVersion,
   useSidebarSearch,
+  useTasksExpanded,
   useTopLevelMode,
   useWeChatSelectedPeer,
   useWeChatSelectedTask,
   useWeChatSelectedApproval,
   topLevelModeStore,
   wechatUiStore,
+  peerToSelection,
   type WeChatSelectedPeer,
 } from "@/stores/wechat-mode-store";
 import { useWeChatData } from "@/stores/wechat-data-store";
-import { useTaskConversation } from "@/stores/wechat-task-store";
+import { useTaskConversation, useWeChatTasks } from "@/stores/wechat-task-store";
 import { useApproval, useApprovals } from "@/stores/wechat-approval-store";
 import { TaskConversationView } from "./task-conversation-view";
+import { RouterScreen } from "./router-screen";
+import { ReassignOverlay } from "./reassign-overlay";
+import { StageBadge } from "./stage-badge";
 import { ApprovalCard } from "./approval-card";
 import { useWeChatMessageSearch } from "@/stores/wechat-search-store";
 import { classifyDelivery } from "@/yuyi/delivery-states";
@@ -54,7 +64,9 @@ import {
   buildDirectoryGroups,
   formatUnreadCount,
   groupAgentRows,
+  routerUnreadCount,
   searchConversationsAndAgents,
+  sortTaskRows,
   type AgentConversationRow,
   type DirectoryEntry,
 } from "./wechat-model";
@@ -391,10 +403,10 @@ export function WeChatSidebar(): ReactElement {
     [conversationFilter, conversations, status],
   );
   const agentRows = useMemo(() => groupAgentRows(visibleConversations), [visibleConversations]);
-  const taskRows = useMemo(
-    () => visibleConversations.filter((entry) => entry.peer.kind === "task"),
-    [visibleConversations],
-  );
+  const { rows: projectionRows, badges } = useWeChatTasks(serverId);
+  const sortedTasks = useMemo(() => sortTaskRows(projectionRows), [projectionRows]);
+  const routerUnread = routerUnreadCount(conversations, projectionRows);
+  const tasksExpanded = useTasksExpanded();
   const observeRows = useMemo(
     () => visibleConversations.filter((entry) => entry.peer.kind === "observe"),
     [visibleConversations],
@@ -415,30 +427,35 @@ export function WeChatSidebar(): ReactElement {
   useEffect(() => {
     if (!search) searchRef.current?.reset();
   }, [search]);
+
   useEffect(() => {
-    if (!selectedPeer) return;
+    if (selectedPeer?.kind !== "peer") return;
     const id = `wechat-agent-${agentIdFromPeerKey(selectedPeer.key)}`;
     document.getElementById(id)?.scrollIntoView({ block: "nearest" });
   }, [selectedPeer]);
 
   const openChat = useCallback(
     (entry: YuyiChatEntry) => {
-      topLevelModeStore.selectPeer({ ...entry.peer, serverId });
+      topLevelModeStore.selectPeer(peerToSelection(entry.peer, serverId));
       wechatUiStore.setSearch("");
     },
     [serverId],
   );
   const openTask = useCallback(
-    (entry: YuyiChatEntry) => {
-      topLevelModeStore.selectTask({
-        rootTaskId: entry.peer.key.slice(5),
-        title: entry.peer.title,
-        serverId,
-      });
+    (taskId: string) => {
+      topLevelModeStore.selectPeer({ kind: "task", taskId, serverId });
       wechatUiStore.setSearch("");
     },
     [serverId],
   );
+  const openRouter = useCallback(() => {
+    topLevelModeStore.selectPeer({ kind: "router", serverId });
+    wechatUiStore.setSearch("");
+  }, [serverId]);
+  const toggleTasks = useCallback(() => {
+    wechatUiStore.setTasksExpanded(!tasksExpanded);
+  }, [tasksExpanded]);
+
   const openMessage = useCallback(
     (target: { serverId: string; peerKey: string; messageId: string }) => {
       const conversation = conversations.find((entry) => entry.peer.key === target.peerKey);
@@ -453,7 +470,8 @@ export function WeChatSidebar(): ReactElement {
   );
   const deleteConversation = useCallback(
     (entry: YuyiChatEntry) => {
-      if (selectedPeer?.key === entry.peer.key) topLevelModeStore.selectPeer(null);
+      if (selectedPeer?.kind === "peer" && selectedPeer.key === entry.peer.key)
+        topLevelModeStore.selectPeer(null);
       return refresh();
     },
     [refresh, selectedPeer],
@@ -461,12 +479,9 @@ export function WeChatSidebar(): ReactElement {
   const openAgent = useCallback(
     (entry: DirectoryEntry) => {
       if (!entry.key || entry.disabled) return;
-      topLevelModeStore.selectPeer({
-        key: entry.key,
-        title: entry.title,
-        kind: entry.kind,
-        serverId,
-      });
+      topLevelModeStore.selectPeer(
+        peerToSelection({ key: entry.key, title: entry.title, kind: entry.kind }, serverId),
+      );
       wechatUiStore.setSearch("");
     },
     [serverId],
@@ -541,6 +556,32 @@ export function WeChatSidebar(): ReactElement {
               serverId={serverId ?? ""}
               onOpen={openMessage}
             />
+            {/* v3 G22（§6.5⑥）：任务维度命中（标题 + 派单理由） */}
+            {messageSearch.tickets.length > 0 ? (
+              <>
+                <Text style={styles.groupTitle}>
+                  {t("wechat.taskResults", { count: messageSearch.tickets.length })}
+                </Text>
+                {messageSearch.tickets.map((ticket) => (
+                  <PressHighlight
+                    key={ticket.taskId}
+                    style={styles.chatRow}
+                    onPress={() => openTask(ticket.taskId)}
+                    accessibilityRole="button"
+                  >
+                    <AgentAvatar kind="task" />
+                    <View style={styles.chatRowMain}>
+                      <Text style={styles.chatRowTitle} numberOfLines={1}>
+                        {ticket.title ?? ticket.taskId}
+                      </Text>
+                      <Text style={styles.chatRowSub} numberOfLines={1}>
+                        {ticket.stage}
+                      </Text>
+                    </View>
+                  </PressHighlight>
+                ))}
+              </>
+            ) : null}
             {searchResults.conversations.length +
               searchResults.agents.length +
               messageSearch.results.length ===
@@ -556,7 +597,57 @@ export function WeChatSidebar(): ReactElement {
           </View>
         ) : (
           <>
-            <Text style={styles.groupTitle}>{t("agentChat.recent")}</Text>
+            <PressHighlight
+              style={[styles.chatRow, selectedPeer?.kind === "router" && styles.chatRowActive]}
+              onPress={openRouter}
+              accessibilityRole="button"
+              accessibilityLabel={t("wechat.router")}
+            >
+              <AgentAvatar kind="owner" />
+              <View style={styles.chatRowMain}>
+                <Text style={styles.chatRowTitle}>{t("wechat.router")}</Text>
+                <Text style={styles.chatRowSub} numberOfLines={1}>
+                  {t("wechat.routerPlaceholder")}
+                </Text>
+              </View>
+              {routerUnread > 0 ? (
+                <View style={styles.badge}>
+                  <Text style={styles.badgeText}>{formatUnreadCount(routerUnread)}</Text>
+                </View>
+              ) : null}
+            </PressHighlight>
+            <PressHighlight
+              style={styles.groupHeader}
+              onPress={toggleTasks}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: tasksExpanded }}
+            >
+              <Text style={styles.groupTitle}>
+                {t("wechat.section.tasks")}
+                {badges && badges.personOrFail > 0 ? ` · ${badges.personOrFail}` : ""}
+              </Text>
+              <Text style={styles.sectionOrder}>{t("wechat.section.tasksOrder")}</Text>
+              <ThemedChevron
+                size={13}
+                uniProps={mutedIcon}
+                style={{ transform: [{ rotate: tasksExpanded ? "180deg" : "0deg" }] }}
+              />
+            </PressHighlight>
+            {tasksExpanded && sortedTasks.length === 0 ? (
+              <Text style={styles.emptyHint}>{t("wechat.tasksEmpty")}</Text>
+            ) : null}
+            {tasksExpanded
+              ? sortedTasks.map((row) => (
+                  <TaskProjectionRowItem
+                    key={row.taskId}
+                    row={row}
+                    active={selectedPeer?.kind === "task" && selectedPeer.taskId === row.taskId}
+                    onOpen={openTask}
+                  />
+                ))
+              : null}
+            <Text style={styles.groupTitle}>{t("wechat.section.direct")}</Text>
+            <Text style={styles.sectionOrder}>{t("wechat.section.directOrder")}</Text>
             {agentRows.length === 0 ? (
               <Text style={styles.emptyHint}>{t("wechat.emptyConversations")}</Text>
             ) : null}
@@ -564,7 +655,7 @@ export function WeChatSidebar(): ReactElement {
               <AgentRowItem
                 key={`${row.kind}:${row.agentId}`}
                 row={row}
-                activeKey={selectedPeer?.key}
+                activeKey={selectedPeer?.kind === "peer" ? selectedPeer.key : undefined}
                 expanded={expandedAgents.has(row.agentId)}
                 online={Boolean(peers?.some((peer) => peer.agentId === row.agentId))}
                 client={client}
@@ -573,9 +664,6 @@ export function WeChatSidebar(): ReactElement {
                 onChanged={refresh}
                 onDeleted={deleteConversation}
               />
-            ))}
-            {taskRows.map((entry) => (
-              <TaskRowItem key={entry.peer.key} entry={entry} onOpen={openTask} />
             ))}
             {observeRows.length > 0 ? (
               <>
@@ -590,7 +678,9 @@ export function WeChatSidebar(): ReactElement {
                       <ObserveRow
                         key={entry.peer.key}
                         entry={entry}
-                        active={selectedPeer?.key === entry.peer.key}
+                        active={
+                          selectedPeer?.kind === "peer" && selectedPeer.key === entry.peer.key
+                        }
                         onPress={openChat}
                         client={client}
                       />
@@ -664,30 +754,54 @@ function ConversationFilterChip({
   );
 }
 
-// 任务会话行：列表 per-item 回调提取为子组件
-function TaskRowItem({
-  entry,
+// v3 任务行：阶段徽章 + 标题 + 执行者 + 相对时间（无未读数——未读唯一属主是消息流）
+function TaskProjectionRowItem({
+  row,
+  active,
   onOpen,
 }: {
-  entry: YuyiChatEntry;
-  onOpen: (entry: YuyiChatEntry) => void;
+  row: YuyiProjectionRow;
+  active: boolean;
+  onOpen: (taskId: string) => void;
 }): ReactElement {
-  const handlePress = useCallback(() => onOpen(entry), [entry, onOpen]);
+  const handlePress = useCallback(() => onOpen(row.taskId), [row.taskId, onOpen]);
+  const { t, i18n } = useTranslation();
+  const workers = [...new Set(row.assignments?.map((assignment) => assignment.workerId) ?? [])];
   return (
     <PressHighlight
-      style={styles.chatRow}
+      style={[styles.chatRow, active && styles.chatRowActive]}
       onPress={handlePress}
       accessibilityRole="button"
-      accessibilityLabel={entry.peer.title}
+      accessibilityLabel={row.title ?? row.taskId}
     >
-      <AgentAvatar kind="task" />
+      {/* v3 §6.1：执行者头像堆叠（最多 2 个 + 溢出计数），不再只有占位 task 图标 */}
+      <View style={styles.taskAvatarStack}>
+        {workers.length > 0 ? (
+          workers
+            .slice(0, 2)
+            .map((workerId) => <AgentAvatar key={workerId} kind="agent" size={28} />)
+        ) : (
+          <AgentAvatar kind="task" />
+        )}
+        {workers.length > 2 ? (
+          <Text style={styles.taskAvatarOverflow}>+{workers.length - 2}</Text>
+        ) : null}
+      </View>
       <View style={styles.chatRowMain}>
         <Text style={styles.chatRowTitle} numberOfLines={1}>
-          {entry.peer.title}
+          {row.title ?? row.taskId}
+          {row.stalledAt ? ` · ${t("wechat.stalled")}` : ""}
         </Text>
         <Text style={styles.chatRowSub} numberOfLines={1}>
-          {entry.lastText}
+          {workers.join(" / ") || t("wechat.taskPending")}
         </Text>
+      </View>
+      <View style={styles.taskRowMeta}>
+        {/* v3 §6.1：相对时间（此前注释声称但未实现） */}
+        <Text style={styles.taskRowTime}>
+          {relativeTime(row.lastTurnAt ?? row.createdAt, t, i18n.language)}
+        </Text>
+        <StageBadge stage={row.stage} stalled={Boolean(row.stalledAt)} />
       </View>
     </PressHighlight>
   );
@@ -707,6 +821,14 @@ function WeChatMainPane({
   participantIntent: string[] | undefined;
   onOpenTaskMember: (agentId: string) => void;
 }): ReactElement {
+  if (selectedPeer?.kind === "router") {
+    return (
+      <RouterScreen
+        serverId={serverId}
+        onSelectTask={(taskId) => topLevelModeStore.selectPeer({ kind: "task", taskId, serverId })}
+      />
+    );
+  }
   if (selectedTask) {
     return (
       <TaskConversationRoute
@@ -718,13 +840,13 @@ function WeChatMainPane({
       />
     );
   }
-  if (selectedPeer) {
+  if (selectedPeer?.kind === "peer") {
     return (
       <AgentChatScreen
         serverId={serverId}
         peerKey={selectedPeer.key}
         title={selectedPeer.title}
-        kind={selectedPeer.kind}
+        kind={selectedPeer.peerKind ?? "agent"}
       />
     );
   }
@@ -770,31 +892,62 @@ function TaskConversationRoute({
   onOpenMember: (agentId: string) => void;
 }): ReactElement {
   const snapshot = useTaskConversation(rootTaskId, serverId);
+  const hosts = useHosts();
+  const host = hosts.find((item) => item.serverId === serverId) ?? hosts[0];
+  const client = useMemo(() => (host ? createYuyiClient(host) : null), [host]);
+  const [reassignOpen, setReassignOpen] = useState(false);
+  const followup = useCallback(
+    async (text: string) => {
+      if (client) await client.chats.sendChat(`task:${rootTaskId}`, text);
+    },
+    [client, rootTaskId],
+  );
   return (
-    <TaskConversationView
-      rootTaskId={rootTaskId}
-      title={title}
-      task={snapshot.task}
-      messages={snapshot.messages}
-      participantIntent={participantIntent}
-      onBroadcast={snapshot.broadcast}
-      onOpenMember={onOpenMember}
-    />
+    <View style={{ flex: 1 }}>
+      <TaskConversationView
+        rootTaskId={rootTaskId}
+        title={title}
+        row={snapshot.row}
+        task={undefined}
+        messages={snapshot.messages}
+        participantIntent={participantIntent}
+        onAnswer={snapshot.answer}
+        onFollowup={followup}
+        onReassign={() => setReassignOpen(true)}
+        onCloseTask={() => snapshot.close()}
+        onOpenMember={onOpenMember}
+      />
+      {reassignOpen && (
+        <ReassignOverlay
+          taskId={rootTaskId}
+          serverId={serverId}
+          onClose={() => setReassignOpen(false)}
+          onReassign={async (workerId, saveRule) => {
+            await snapshot.reassign(workerId, saveRule);
+            setReassignOpen(false);
+          }}
+        />
+      )}
+    </View>
   );
 }
 
 export function WeChatMain({ serverId: routeServerId }: { serverId?: string } = {}): ReactElement {
-  const { t } = useTranslation();
+  // 保留语言订阅（子组件用各自 t），本组件不直接消费 t
+  useTranslation();
   const hosts = useHosts();
   const serverId = routeServerId ?? hosts[0]?.serverId ?? "";
   const selectedPeer = useWeChatSelectedPeer();
   const selectedTask = useWeChatSelectedTask();
-  const [taskIntents, setTaskIntents] = useState<Record<string, string[]>>({});
+  const host = hosts.find((item) => item.serverId === serverId) ?? hosts[0];
+  const client = useMemo(() => (host ? createYuyiClient(host) : null), [host]);
   const mode = useTopLevelMode();
   const sidebarSearch = useSidebarSearch();
   const directoryOpen = useDirectoryOpen();
   const directoryFilter = useDirectoryFilter();
   const { conversations, peers, status, loaded, error } = useWeChatData(serverId);
+  // v3 G17：任务选中守卫需要投影行（此前误在 WeChatSidebar 作用域，WeChatMain 需自行取）
+  const { rows: projectionRows } = useWeChatTasks(serverId);
   const directoryGroups = useMemo(
     () => buildDirectoryGroups(peers, status, conversations),
     [conversations, peers, status],
@@ -805,40 +958,31 @@ export function WeChatMain({ serverId: routeServerId }: { serverId?: string } = 
       topLevelModeStore.selectPeer(null);
       return;
     }
-    if (!isPeerStillAvailable(selectedPeer, conversations, peers, status)) {
+    if (!isPeerStillAvailable(selectedPeer, conversations, peers, status, projectionRows)) {
       topLevelModeStore.selectPeer(null);
     }
-  }, [conversations, error, loaded, peers, selectedPeer, serverId, status]);
+  }, [conversations, error, loaded, peers, projectionRows, selectedPeer, serverId, status]);
   const openDirectoryEntry = useCallback(
     (entry: DirectoryEntry) => {
       if (!entry.key || entry.disabled) return;
-      topLevelModeStore.selectPeer({
-        key: entry.key,
-        title: entry.title,
-        kind: entry.kind,
-        serverId,
-      });
+      topLevelModeStore.selectPeer(
+        peerToSelection({ key: entry.key, title: entry.title, kind: entry.kind }, serverId),
+      );
       wechatUiStore.closeDirectory();
     },
     [serverId],
   );
   const createTaskBroadcast = useCallback(
     (entries: DirectoryEntry[]) => {
-      const rootTaskId = `task_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-      setTaskIntents((current) => ({
-        ...current,
-        [rootTaskId]: entries
-          .map((entry) => entry.key?.split(":")[0])
-          .filter((value): value is string => Boolean(value)),
-      }));
-      topLevelModeStore.selectTask({
-        rootTaskId,
-        title: t("wechat.createTaskBroadcast"),
-        serverId,
-      });
+      // v3：伪群废除——多选联系人 = @多指名确定性并行派单（规则 1b），经总管管线
+      const mentions = entries.map((entry) => `@${entry.title}`).join(" ");
+      topLevelModeStore.selectPeer({ kind: "router", serverId });
       wechatUiStore.closeDirectory();
+      if (client && entries.length > 0) {
+        void client.chats.sendChat("router", `${mentions} 并行任务`.trim()).catch(() => undefined);
+      }
     },
-    [serverId, t],
+    [serverId, client],
   );
   const openTaskMember = useCallback(
     (agentId: string) => {
@@ -853,27 +997,45 @@ export function WeChatMain({ serverId: routeServerId }: { serverId?: string } = 
         conversation?.peer.key ??
         (peer?.agentId && session?.name ? `${peer.agentId}:${session.name}` : null);
       if (key)
-        topLevelModeStore.selectPeer({
-          key,
-          title: conversation?.peer.title ?? session?.title ?? agentId,
-          kind: conversation?.peer.kind ?? "agent",
-          serverId,
-        });
+        topLevelModeStore.selectPeer(
+          peerToSelection(
+            {
+              key,
+              title: conversation?.peer.title ?? session?.title ?? agentId,
+              kind: conversation?.peer.kind ?? "agent",
+            },
+            serverId,
+          ),
+        );
     },
     [conversations, peers, serverId],
   );
   const moveConversation = useCallback(
     (delta: 1 | -1) => {
-      const rows = conversations.filter(
-        (entry) => entry.peer.kind === "agent" || entry.peer.kind === "owner",
-      );
-      if (rows.length === 0) return;
-      const currentIndex = rows.findIndex((entry) => entry.peer.key === selectedPeer?.key);
-      const nextIndex = nextConversationIndex(currentIndex, delta, rows.length);
-      const next = rows[nextIndex]!;
-      topLevelModeStore.selectPeer({ ...next.peer, serverId });
+      // v3 §6.7：j/k 复合序 = Router 行 → 任务段（阶段序）→ 直连段
+      const items: WeChatSelectedPeer[] = [
+        { kind: "router", serverId },
+        ...sortTaskRows(projectionRows).map(
+          (row) => ({ kind: "task", taskId: row.taskId, serverId }) as WeChatSelectedPeer,
+        ),
+        ...conversations
+          .filter((entry) => entry.peer.kind === "agent" || entry.peer.kind === "owner")
+          .map((entry) => peerToSelection(entry.peer, serverId)),
+      ];
+      if (items.length === 0) return;
+      const currentIndex = items.findIndex((item) => {
+        if (!selectedPeer || item.kind !== selectedPeer.kind) return false;
+        if (item.kind === "router") return true;
+        if (item.kind === "task" && selectedPeer.kind === "task")
+          return item.taskId === selectedPeer.taskId;
+        return (
+          item.kind === "peer" && selectedPeer.kind === "peer" && item.key === selectedPeer.key
+        );
+      });
+      const nextIndex = nextConversationIndex(currentIndex, delta, items.length);
+      topLevelModeStore.selectPeer(items[nextIndex]!);
     },
-    [conversations, selectedPeer?.key, serverId],
+    [conversations, projectionRows, selectedPeer, serverId],
   );
   useKeyboardActionHandler({
     handlerId: "wechat-main",
@@ -928,7 +1090,7 @@ export function WeChatMain({ serverId: routeServerId }: { serverId?: string } = 
         selectedTask={selectedTask}
         selectedPeer={selectedPeer}
         serverId={serverId}
-        participantIntent={selectedTask ? taskIntents[selectedTask.rootTaskId] : undefined}
+        participantIntent={undefined}
         onOpenTaskMember={openTaskMember}
       />
       <DirectoryOverlay
@@ -947,6 +1109,11 @@ export function WeChatMain({ serverId: routeServerId }: { serverId?: string } = 
 
 const styles = StyleSheet.create((theme) => ({
   sidebar: { flex: 1 },
+  // v3 §6.1 任务行（G23）：头像堆叠 + 相对时间 + 阶段徽章
+  taskAvatarStack: { flexDirection: "row", alignItems: "center", gap: 2 },
+  taskAvatarOverflow: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.code },
+  taskRowMeta: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
+  taskRowTime: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.code },
   approvalOverlay: {
     position: "absolute",
     top: 16,
@@ -1016,6 +1183,14 @@ const styles = StyleSheet.create((theme) => ({
     paddingVertical: theme.spacing[2],
   },
   agentGroup: { marginBottom: theme.spacing[1] },
+  chatRowActive: {
+    backgroundColor: theme.colors.surface1,
+  },
+  sectionOrder: {
+    color: theme.colors.foregroundExtraMuted,
+    fontSize: 11,
+    paddingHorizontal: theme.spacing[2],
+  },
   chatRow: {
     marginHorizontal: theme.spacing[2],
     borderRadius: theme.borderRadius.lg,

@@ -6,7 +6,12 @@ import { useTaskConversation } from "./wechat-task-store";
 
 vi.mock("@/runtime/host-runtime", () => ({ useHosts: () => [] }));
 vi.mock("@/navigation/host-route-context", () => ({ useHostRouteServerId: () => undefined }));
-vi.mock("./wechat-data-store", () => ({ useWeChatData: () => ({ eventRevision: 0 }) }));
+vi.mock("./wechat-data-store", () => ({
+  useWeChatData: () => ({ eventRevision: 0 }),
+  acquireWeChatData: () => () => undefined,
+  registerWeChatPollListener: () => () => undefined,
+  registerWeChatTaskEventHandler: () => () => undefined,
+}));
 
 describe("wechat snapshot stability", () => {
   it("keeps an empty task snapshot stable across renders", () => {
@@ -14,7 +19,7 @@ describe("wechat snapshot stability", () => {
     const first = result.current;
     rerender();
     expect(result.current.messages).toBe(first.messages);
-    expect(result.current.rootTaskId).toBe("task_stable");
+    expect(result.current.taskId).toBe("task_stable");
   });
 
   it("does not create a new approval snapshot on every store read", () => {

@@ -2,7 +2,10 @@ import type { Application, Response } from "express";
 
 interface ChatEvent {
   kind: string;
-  peerKey: string;
+  peerKey?: string;
+  taskId?: string;
+  stage?: string;
+  seq?: number;
 }
 
 export interface ChatManagementService {
@@ -18,13 +21,6 @@ export interface ChatManagementService {
   deleteChat(peerKey: string): Promise<boolean>;
   taskSnapshot(taskId: string): Promise<unknown>;
   taskMessages(rootTaskId: string): Promise<unknown>;
-  broadcastAsOwner(input: {
-    text: string;
-    title: string;
-    taskId: string;
-    parentTaskId?: string;
-    myName?: string;
-  }): Promise<unknown>;
   approvalList(): unknown;
   resolveApproval(input: {
     approvalId: string;
@@ -32,6 +28,13 @@ export interface ChatManagementService {
     note?: string;
   }): Promise<unknown>;
   subscribeChatEvents(listener: (event: ChatEvent) => void): () => void;
+  listTasks(filter: { stage?: string; since?: number }): unknown;
+  listWorkers(): unknown[];
+  taskDetail(taskId: string): unknown;
+  taskBadges(): Promise<unknown>;
+  closeTask(ticketId: string, reason?: string): Promise<unknown>;
+  reassignTask(ticketId: string, workerId: string, saveRule?: boolean): Promise<unknown>;
+  answerTask(ticketId: string, input: { answer: string; action?: string }): Promise<unknown>;
 }
 
 function active(service: ChatManagementService, res: Response): boolean {
@@ -187,38 +190,6 @@ export function registerChatManagementRoutes(
       .catch((error) => asyncError(res, error));
   });
 
-  app.post("/api/yuyi/chat/broadcast", (req, res) => {
-    if (!active(service, res)) return;
-    const input = req.body as {
-      title?: unknown;
-      text?: unknown;
-      taskId?: unknown;
-      parentTaskId?: unknown;
-      myName?: unknown;
-    };
-    if (
-      typeof input.title !== "string" ||
-      !input.title.trim() ||
-      typeof input.text !== "string" ||
-      !input.text.trim() ||
-      typeof input.taskId !== "string" ||
-      !input.taskId.trim()
-    ) {
-      res.status(400).json({ error: "任务标题、正文和 taskId 必填" });
-      return;
-    }
-    void service
-      .broadcastAsOwner({
-        title: input.title,
-        text: input.text,
-        taskId: input.taskId,
-        ...(typeof input.parentTaskId === "string" ? { parentTaskId: input.parentTaskId } : {}),
-        ...(typeof input.myName === "string" ? { myName: input.myName } : {}),
-      })
-      .then((result) => res.json(result))
-      .catch((error) => asyncError(res, error));
-  });
-
   app.get("/api/yuyi/task/messages", (req, res) => {
     if (!active(service, res)) return;
     const root = String(req.query.root ?? "").trim();
@@ -242,6 +213,79 @@ export function registerChatManagementRoutes(
     void service
       .taskSnapshot(taskId)
       .then((snapshot) => res.json(snapshot ?? {}))
+      .catch((error) => asyncError(res, error));
+  });
+
+  // v3 M3-R1：工单 tasks API（投影读 + 生命周期写；SSE task 事件经既有 chat/events 判别联合下发）
+  app.get("/api/yuyi/tasks", (req, res) => {
+    if (!active(service, res)) return;
+    const sinceRaw = typeof req.query.since === "string" ? Number(req.query.since) : undefined;
+    res.json(
+      service.listTasks({
+        stage: typeof req.query.stage === "string" ? req.query.stage : undefined,
+        since: Number.isFinite(sinceRaw) ? sinceRaw : undefined,
+      }),
+    );
+  });
+
+  app.get("/api/yuyi/tasks/badges", (_req, res) => {
+    if (!active(service, res)) return;
+    void service
+      .taskBadges()
+      .then((badges) => res.json(badges))
+      .catch((error) => asyncError(res, error));
+  });
+
+  app.get("/api/yuyi/workers", (_req, res) => {
+    if (!active(service, res)) return;
+    res.json(service.listWorkers());
+  });
+
+  app.get("/api/yuyi/tasks/:id", (req, res) => {
+    if (!active(service, res)) return;
+    const row = service.taskDetail(req.params.id);
+    if (!row) {
+      res.status(404).json({ error: "ticket not found" });
+      return;
+    }
+    res.json(row);
+  });
+
+  app.post("/api/yuyi/tasks/:id/close", (req, res) => {
+    if (!active(service, res)) return;
+    const reason = typeof req.body?.reason === "string" ? req.body.reason : undefined;
+    void service
+      .closeTask(req.params.id, reason)
+      .then((result) => res.json(result))
+      .catch((error) => asyncError(res, error));
+  });
+
+  app.post("/api/yuyi/tasks/:id/reassign", (req, res) => {
+    if (!active(service, res)) return;
+    const workerId = req.body?.workerId;
+    if (typeof workerId !== "string" || workerId === "") {
+      res.status(400).json({ error: "workerId 必填" });
+      return;
+    }
+    // v3 G18（§5.3）：reassign 支持 saveRule?——改派确认时可沉淀为路由规则
+    const saveRule = req.body?.saveRule === true;
+    void service
+      .reassignTask(req.params.id, workerId, saveRule)
+      .then((row) => res.json(row))
+      .catch((error) => asyncError(res, error));
+  });
+
+  app.post("/api/yuyi/tasks/:id/answer", (req, res) => {
+    if (!active(service, res)) return;
+    const answer = req.body?.answer;
+    if (typeof answer !== "string") {
+      res.status(400).json({ error: "answer 必填" });
+      return;
+    }
+    const action = typeof req.body?.action === "string" ? req.body.action : undefined;
+    void service
+      .answerTask(req.params.id, { answer, action })
+      .then((result) => res.json(result))
       .catch((error) => asyncError(res, error));
   });
 

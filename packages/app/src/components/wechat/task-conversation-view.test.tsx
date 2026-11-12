@@ -4,35 +4,21 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskConversationView } from "./task-conversation-view";
 import { i18n } from "@/i18n/i18next";
-import type { YuyiTaskIndex } from "@/yuyi/api";
+import type { YuyiProjectionRow } from "@/yuyi/api";
 
-vi.mock("@/components/adaptive-modal-sheet", () => ({
-  AdaptiveModalSheet: ({ children }: { children: React.ReactNode }) =>
-    React.createElement("div", null, children),
-}));
 vi.mock("@/components/ui/press-highlight", () => ({
   PressHighlight: ({
     children,
     onPress,
     accessibilityLabel,
-    disabled,
-    testID,
   }: {
     children: React.ReactNode;
     onPress?: () => void;
     accessibilityLabel?: string;
-    disabled?: boolean;
-    testID?: string;
   }) =>
     React.createElement(
       "button",
-      {
-        type: "button",
-        onClick: onPress,
-        "aria-label": accessibilityLabel,
-        disabled,
-        "data-testid": testID,
-      },
+      { type: "button", onClick: onPress, "aria-label": accessibilityLabel },
       children,
     ),
 }));
@@ -55,21 +41,60 @@ vi.mock("@/components/ui/text-input", () => ({
       "aria-label": accessibilityLabel ?? placeholder,
     }),
 }));
+vi.mock("./result-card", () => ({
+  ResultCard: ({ message }: { message: { text: string } }) =>
+    React.createElement("div", null, message.text),
+}));
+vi.mock("./task-segment-list", () => ({
+  TaskSegmentList: () => null,
+}));
+vi.mock("./agent-avatar", () => ({
+  AgentAvatar: () => React.createElement("span", null, "avatar"),
+}));
+vi.mock("./stage-badge", () => ({
+  StageBadge: ({ stage }: { stage: string }) => React.createElement("span", null, stage),
+}));
 
-const task: YuyiTaskIndex = {
-  taskId: "task_child",
-  rootTaskId: "task_root",
-  participants: ["agent-a", "agent-b"],
-  messageCount: 1,
-  firstAt: 2,
-  lastAt: 2,
-  segments: [
-    { taskId: "task_root", messageCount: 1, firstAt: 1, lastAt: 1 },
-    { taskId: "task_child", parentTaskId: "task_root", messageCount: 1, firstAt: 2, lastAt: 2 },
-  ],
-};
+function row(over: Partial<YuyiProjectionRow> = {}): YuyiProjectionRow {
+  return {
+    taskId: "t1",
+    seq: 1,
+    stage: "working",
+    createdAt: 1,
+    title: "修复登录",
+    assignments: [{ workerId: "agent-a", replyTo: "m0", state: "running" }],
+    ...over,
+  };
+}
 
-describe("TaskConversationView", () => {
+function setup(
+  overrides: {
+    row?: YuyiProjectionRow | null;
+    onAnswer?: (input: { answer: string; action?: string }) => Promise<unknown>;
+    onFollowup?: (text: string) => Promise<unknown>;
+    onReassign?: () => void;
+    onCloseTask?: () => Promise<unknown>;
+  } = {},
+) {
+  const props = {
+    rootTaskId: "t1",
+    title: "修复登录",
+    row: overrides.row === undefined ? row() : overrides.row,
+    task: undefined,
+    messages: [],
+    onAnswer:
+      overrides.onAnswer ??
+      vi.fn(async (_input: { answer: string; action?: string }) => ({ ok: true })),
+    onFollowup: overrides.onFollowup ?? vi.fn(async (_text: string) => ({ ok: true })),
+    onReassign: overrides.onReassign ?? vi.fn(),
+    onCloseTask: overrides.onCloseTask ?? vi.fn(async () => ({ ok: true })),
+    onOpenMember: vi.fn(),
+  };
+  render(<TaskConversationView {...props} />);
+  return props;
+}
+
+describe("TaskConversationView (v3)", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("zh-CN");
   });
@@ -78,74 +103,59 @@ describe("TaskConversationView", () => {
     await i18n.changeLanguage("en");
   });
 
-  it("makes wildcard delivery explicit, expands segments and navigates members", async () => {
-    const broadcast = vi.fn(async () => ({
-      ok: true,
-      delivery: "delivered" as const,
-      taskId: "task_root",
-      detail: "forwarded to 2 instance(s)",
-    }));
-    const openMember = vi.fn();
-    render(
-      <TaskConversationView
-        rootTaskId="task_root"
-        title="协作任务"
-        task={task}
-        messages={[{ id: "m1", at: 1, dir: "in", text: "root message", taskId: "task_root" }]}
-        onBroadcast={broadcast}
-        onOpenMember={openMember}
-      />,
-    );
-    expect(screen.getByText("广播面向全部可达 Agent")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "发送广播" })).toHaveProperty("disabled", true);
-    fireEvent.change(screen.getByPlaceholderText("任务标题"), { target: { value: "发布任务" } });
-    fireEvent.change(screen.getByPlaceholderText("广播正文"), { target: { value: "请处理" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送广播" }));
-    await screen.findByText("forwarded to 2 instance(s)");
-    expect(broadcast).toHaveBeenCalledWith({ title: "发布任务", text: "请处理" });
-
-    fireEvent.click(screen.getByRole("button", { name: "查看任务段" }));
-    expect(screen.getByRole("button", { name: /task_child/ })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "成员 agent-a" }));
-    expect(openMember).toHaveBeenCalledWith("agent-a");
+  it("sends a scope follow-up through the pipeline composer", () => {
+    const props = setup();
+    fireEvent.change(screen.getByPlaceholderText("追问该工单…"), {
+      target: { value: "用 vitest" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    expect(props.onFollowup).toHaveBeenCalledWith("用 vitest");
   });
 
-  it("shows a real failure without inserting a successful task message", async () => {
-    render(
-      <TaskConversationView
-        rootTaskId="task_root"
-        title="协作任务"
-        task={task}
-        messages={[]}
-        onBroadcast={vi.fn(async () => ({
-          ok: false,
-          delivery: "failed" as const,
-          taskId: "task_root",
-          detail: "denied",
-        }))}
-        onOpenMember={vi.fn()}
-      />,
-    );
-    fireEvent.change(screen.getByPlaceholderText("任务标题"), { target: { value: "任务" } });
-    fireEvent.change(screen.getByPlaceholderText("广播正文"), { target: { value: "正文" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送广播" }));
-    await screen.findByText("denied");
-    expect(screen.queryByText("正文")).toBeNull();
+  it("answers a worker question instead of sending a follow-up", () => {
+    const props = setup({
+      row: row({
+        stage: "person/answer",
+        pendingQuestion: { cause: "worker-question", question: "允许改 hub?", askedAt: 1 },
+      }),
+    });
+    expect(screen.getByText("允许改 hub?")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("回答后执行者继续…"), {
+      target: { value: "允许" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "回答" }));
+    expect(props.onAnswer).toHaveBeenCalledWith({ answer: "允许" });
+    expect(props.onFollowup).not.toHaveBeenCalled();
   });
 
-  it("disables the composer for a closed segment", () => {
-    render(
-      <TaskConversationView
-        rootTaskId="task_root"
-        title="已关闭任务"
-        task={task}
-        messages={[]}
-        closed
-        onBroadcast={vi.fn()}
-        onOpenMember={vi.fn()}
-      />,
-    );
-    expect(screen.getByRole("button", { name: "发送广播" })).toHaveProperty("disabled", true);
-    expect(screen.getByText("任务段已关闭或归档")).toBeTruthy();
+  it("renders router-clarify options and answers with the chosen action", () => {
+    const props = setup({
+      row: row({
+        stage: "person/answer",
+        pendingQuestion: {
+          cause: "router-clarify",
+          question: "派给谁?",
+          askedAt: 1,
+          options: [{ label: "开发盒", action: "dispatch:w-dev" }],
+        },
+      }),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "开发盒" }));
+    expect(props.onAnswer).toHaveBeenCalledWith({ answer: "开发盒", action: "dispatch:w-dev" });
+  });
+
+  it("hides the composer and lifecycle actions for a closed ticket", () => {
+    setup({ row: row({ stage: "closed", closedAt: 2 }) });
+    expect(screen.queryByPlaceholderText("追问该工单…")).toBeNull();
+    expect(screen.queryByRole("button", { name: "改派" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "关闭工单" })).toBeNull();
+  });
+
+  it("exposes reassign and close actions on an open ticket", () => {
+    const props = setup();
+    fireEvent.click(screen.getByRole("button", { name: "改派" }));
+    expect(props.onReassign).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "关闭工单" }));
+    expect(props.onCloseTask).toHaveBeenCalled();
   });
 });

@@ -129,6 +129,7 @@ describe("Agent chat P1 visual feedback", () => {
         peerKind="agent"
         peerTitle="Builder"
         peerKey="agent-1:workspace"
+        serverId="srv-1"
         sessionOptions={[]}
         onSelectSession={vi.fn()}
         isLocal

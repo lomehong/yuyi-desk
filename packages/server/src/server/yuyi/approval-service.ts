@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Logger } from "pino";
 import type { AgentManager } from "../agent/agent-manager.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
@@ -18,6 +20,8 @@ export interface DaemonApproval {
   error?: string;
   note?: string;
   remote?: boolean;
+  /** v3：关联工单（person/review 投影引用） */
+  taskId?: string;
 }
 
 interface ApprovalOptions {
@@ -27,12 +31,39 @@ interface ApprovalOptions {
   knownSecrets: () => string[];
   now?: () => number;
   onChange?: (approval: DaemonApproval) => void;
+  /** v3 G29（§5.2:280）：审批记录持久化目录（~/.yuyi-desk） */
+  dir?: string;
 }
 
 export class DaemonApprovalService {
   private readonly records = new Map<string, DaemonApproval>();
+  private readonly filePath?: string;
 
-  constructor(private readonly opts: ApprovalOptions) {}
+  constructor(private readonly opts: ApprovalOptions) {
+    this.filePath = opts.dir ? join(opts.dir, "approvals.json") : undefined;
+    this.load();
+  }
+
+  /** 启动加载（§5.2 审批本机恢复）：文件缺失/损坏按空集处理，不阻断启动 */
+  private load(): void {
+    if (!this.filePath) return;
+    try {
+      const items = JSON.parse(readFileSync(this.filePath, "utf8")) as DaemonApproval[];
+      for (const item of items) this.records.set(item.approvalId, item);
+    } catch {
+      // ENOENT 或损坏 → 空集
+    }
+  }
+
+  private save(): void {
+    if (!this.filePath) return;
+    try {
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      writeFileSync(this.filePath, JSON.stringify(this.list(), null, 2));
+    } catch {
+      // 持久化尽力而为：不阻断审批主流程
+    }
+  }
 
   private now(): number {
     return this.opts.now?.() ?? Date.now();
@@ -69,6 +100,7 @@ export class DaemonApprovalService {
     fromAgentId?: string;
     permission: AgentPermissionRequest;
     expiresAt?: number;
+    taskId?: string;
     send: (input: {
       approvalId: string;
       summary: string;
@@ -84,8 +116,10 @@ export class DaemonApprovalService {
       summary: this.summary(input.permission),
       expiresAt: input.expiresAt ?? this.now() + 5 * 60_000,
       state: "pending",
+      ...(input.taskId ? { taskId: input.taskId } : {}),
     };
     this.records.set(approvalId, record);
+    this.save();
     this.emit(record);
     const ack = await input.send({
       approvalId,
@@ -94,6 +128,7 @@ export class DaemonApprovalService {
     });
     if (!ack.ok) {
       record.error = ack.detail ?? "approval request failed";
+      this.save();
       this.emit(record);
     }
     return { ...record };
@@ -114,6 +149,7 @@ export class DaemonApprovalService {
       remote: true,
     };
     this.records.set(input.approvalId, record);
+    this.save();
     this.emit(record);
     return { ...record };
   }
@@ -128,6 +164,7 @@ export class DaemonApprovalService {
     record.state = decision;
     record.note = note;
     record.error = undefined;
+    this.save();
     this.emit(record);
     return { ...record };
   }
@@ -143,12 +180,14 @@ export class DaemonApprovalService {
     if (record.state !== "pending") return { state: record.state, idempotent: true };
     if (input.state === "expired" || record.expiresAt <= this.now()) {
       record.state = "expired";
+      this.save();
       this.emit(record);
       return { state: "expired", idempotent: false };
     }
     if (record.remote) {
       record.state = input.decision;
       record.note = input.note;
+      this.save();
       this.emit(record);
       return { state: record.state, idempotent: false };
     }
@@ -166,6 +205,7 @@ export class DaemonApprovalService {
       record.state = input.decision;
       record.note = input.note;
       record.error = undefined;
+      this.save();
       this.emit(record);
       return { state: record.state, idempotent: false };
     } catch (error) {
@@ -174,6 +214,7 @@ export class DaemonApprovalService {
         { err: error, approvalId: record.approvalId },
         "Yuyi approval resume failed",
       );
+      this.save();
       this.emit(record);
       return { state: "pending", idempotent: false };
     }

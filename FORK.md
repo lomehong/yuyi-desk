@@ -232,6 +232,27 @@ broadcastAsOwner target=\* 广播+taskId 段滚动+三笔账）+ TaskBroadcastCo
 oxlint 0/0。⚠ 项目已迁 F:\Development\Code
 odejs\Yuyi。
 
+### Agent 微信 v3（Router/Worker 调度架构）落地（2026-11-11，工作树）
+
+按《御驿-Agent微信-v3架构设计.md》v0.3 §8 全阶段落地，并对 2026-11-11 审计报告
+（31 条 G 编号缺口）逐项补齐。新增 server 侧 14 个 v3 模块（tasks-projection /
+core-writer / task-stage / report-normalize / projection-rebuild / task-reconcile /
+fast-path / router-rules / router-call / message-router / thread-queue /
+worker-registry / parallel-group 等）+ app 侧 router-screen / router-screen-model /
+stage-badge / reassign-overlay / task-notify；改造 service/chat-management-routes/
+conversations/approval-service/link/bootstrap 与 wechat 全域组件。
+
+缺口修复要点：注入退避（injectionBackoff 接线 + phase:delivering + failed hold）、
+对账真源（hasInFlightRun 实测 + coreEvents + attachedTriggers）、Report 按 threadKey
+分流（§6.1 规则 1/2）、事实源唯一归一层（reportFacts 读存量事实 + lastOwnerMessageAt）、
+批处理不再丢批内 trigger（G15）、澄清票 10min 超时自动派单、规则沉淀链路
+（hit/saveRule/sediment/勾选 UI）、seq 游标补投、搜索 task 维度前端接通、
+reassign 重建一致性（turn-ended）、stalled 跨设备（新增 task/phase 帧）、
+审批持久化 + close 联动 cancelAgentRun、typecheck 基线清零（父仓 20→0）。
+验证：父仓 typecheck 0、test:unit 211 pass；desk server typecheck 0 + 252 用例全绿；
+desk app typecheck 0 + 组件测试恢复加载。验收记录见主仓
+`docs/验收记录-Agent微信v3-2026-11-12.md`。
+
 ## 目录布局（2026-11-05 起）
 
 本仓库以 **git submodule** 挂入主仓库：`Yuyi/packages/yuyi-desk`（原

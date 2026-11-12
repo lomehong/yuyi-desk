@@ -162,6 +162,10 @@ export const SHORTCUT_HELP_ROW_ORDER: Record<ShortcutSectionId, readonly string[
     "wechat-mode",
     "wechat-next",
     "wechat-prev",
+    "wechat-open",
+    "wechat-contact-router",
+    "wechat-question-next",
+    "wechat-question-prev",
     "show-shortcuts",
     "toggle-settings",
     "cycle-theme",
@@ -260,6 +264,10 @@ const SHORTCUT_HELP_LABEL_KEYS: Record<string, string> = {
   "wechat-next": "wechat.shortcuts.next",
   "wechat-prev": "wechat.shortcuts.prev",
   "wechat-escape": "wechat.shortcuts.escape",
+  "wechat-open": "wechat.shortcuts.open",
+  "wechat-contact-router": "wechat.shortcuts.contactRouter",
+  "wechat-question-next": "wechat.shortcuts.next",
+  "wechat-question-prev": "wechat.shortcuts.prev",
 };
 
 const SHORTCUT_HELP_NOTE_KEYS: Record<string, string> = {
@@ -315,6 +323,37 @@ const SHORTCUT_BINDINGS: readonly ShortcutBinding[] = [
     action: "wechat.conv.prev",
     combo: "Alt+ArrowUp",
     when: { editable: false, terminal: false, commandCenter: false, focusScope: "other" },
+  },
+  // v3 §6.7：Enter 打开任务会话/展开分组卡；问题卡选项 ↑↓+Enter（RouterScreen 高优先级接管）。
+  // preventDefault:false —— 无 handler 接管时保留按钮原生 Enter 与列表滚动默认行为。
+  {
+    id: "wechat-open-enter",
+    action: "wechat.conv.open",
+    combo: "Enter",
+    repeat: false,
+    when: { editable: false, terminal: false, commandCenter: false, focusScope: "other" },
+    preventDefault: false,
+    help: { id: "wechat-open", section: "general", label: "Open task conversation" },
+  },
+  {
+    id: "wechat-question-next-down",
+    action: "wechat.question.next",
+    combo: "ArrowDown",
+    when: { editable: false, terminal: false, commandCenter: false, focusScope: "other" },
+    preventDefault: false,
+    help: { id: "wechat-question-next", section: "general", label: "Next question card option" },
+  },
+  {
+    id: "wechat-question-prev-up",
+    action: "wechat.question.prev",
+    combo: "ArrowUp",
+    when: { editable: false, terminal: false, commandCenter: false, focusScope: "other" },
+    preventDefault: false,
+    help: {
+      id: "wechat-question-prev",
+      section: "general",
+      label: "Previous question card option",
+    },
   },
   // --- Open project ---
   // Open project moved from Cmd+Shift+O to Cmd+O. The binding ids intentionally

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { streamChatEvents } from "./chat-events";
+import { parseChatStreamEvent, streamChatEvents } from "./chat-events";
 
 function stream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -71,5 +71,85 @@ describe("streamChatEvents", () => {
 
     expect(seenSignal).toBe(controller.signal);
     expect(events).toEqual([]);
+  });
+});
+
+describe("task event whitelist (v3 §5.3)", () => {
+  it("accepts task events without peerKey and requires taskId/stage/seq", () => {
+    expect(parseChatStreamEvent({ kind: "task", taskId: "t_1", stage: "working", seq: 3 })).toEqual(
+      {
+        kind: "task",
+        taskId: "t_1",
+        stage: "working",
+        seq: 3,
+      },
+    );
+    expect(parseChatStreamEvent({ kind: "task", taskId: "t_1", stage: "working" })).toBeNull();
+    expect(parseChatStreamEvent({ kind: "task", taskId: "t_1", seq: 3 })).toBeNull();
+    expect(parseChatStreamEvent({ kind: "task", stage: "idle", seq: 1 })).toBeNull();
+    expect(
+      parseChatStreamEvent({ kind: "task", taskId: "t", stage: "idle", seq: Number.NaN }),
+    ).toBeNull();
+  });
+
+  it("still requires peerKey on chat kinds and rejects unknown kinds", () => {
+    expect(parseChatStreamEvent({ kind: "append", peerKey: "a:b" })).toEqual({
+      kind: "append",
+      peerKey: "a:b",
+    });
+    expect(parseChatStreamEvent({ kind: "append" })).toBeNull();
+    expect(
+      parseChatStreamEvent({ kind: "progress", peerKey: "a:b" } as unknown as Parameters<
+        typeof parseChatStreamEvent
+      >[0]),
+    ).toBeNull();
+    expect(
+      parseChatStreamEvent({ kind: "task", peerKey: "a:b" } as unknown as Parameters<
+        typeof parseChatStreamEvent
+      >[0]),
+    ).toBeNull();
+  });
+
+  it("routes task frames to onTaskEvent only, never to the chat callback", async () => {
+    const encoder = new TextEncoder();
+    const chatEvents: unknown[] = [];
+    const taskEvents: unknown[] = [];
+    await streamChatEvents({
+      origin: "http://localhost",
+      bearer: null,
+      onEvent: (event) => chatEvents.push(event),
+      onTaskEvent: (event) => taskEvents.push(event),
+      fetchImpl: async () =>
+        response(
+          stream([
+            encoder.encode(
+              'event: task\ndata: {"kind":"task","taskId":"t_1","stage":"person/answer","seq":7}\n\n' +
+                'event: append\ndata: {"kind":"append","peerKey":"router"}\n\n' +
+                'data: {"kind":"task","taskId":"t_bad"}\n\n',
+            ),
+          ]),
+        ),
+    });
+
+    expect(taskEvents).toEqual([{ kind: "task", taskId: "t_1", stage: "person/answer", seq: 7 }]);
+    expect(chatEvents).toEqual([{ kind: "append", peerKey: "router" }]);
+  });
+
+  it("drops task frames when no task callback is registered", async () => {
+    const chatEvents: unknown[] = [];
+    await streamChatEvents({
+      origin: "http://localhost",
+      bearer: null,
+      onEvent: (event) => chatEvents.push(event),
+      fetchImpl: async () =>
+        response(
+          stream([
+            new TextEncoder().encode(
+              'data: {"kind":"task","taskId":"t","stage":"idle","seq":1}\n\n',
+            ),
+          ]),
+        ),
+    });
+    expect(chatEvents).toEqual([]);
   });
 });

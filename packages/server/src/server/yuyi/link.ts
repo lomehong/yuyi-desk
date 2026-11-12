@@ -19,6 +19,7 @@ import type {
   DeviceControlFrame,
   RosterSession,
   TaskDataFrame,
+  TaskPhaseFrame,
   TurnFinishedFrame,
   TurnOutcome,
   TurnStartedFrame,
@@ -58,6 +59,8 @@ export interface YuyiLinkOptions {
     opts?: { reason?: string; until?: number },
   ) => Promise<{ ok: boolean; detail?: string }>;
   onTurnEvent?: (frame: TurnStartedFrame | TurnFinishedFrame) => void;
+  /** v3 R6/G24：跨设备工单阶段事件（phase:stalled 假死 Worker 可见） */
+  onTaskPhase?: (frame: TaskPhaseFrame) => void;
   onApprovalRequest?: (frame: DeviceControlFrame) => void;
   onApprovalResult?: (frame: ApprovalResultFrame) => void;
 }
@@ -126,6 +129,10 @@ export class YuyiLink {
         }
         if (frame.type === "agent/turn-started" || frame.type === "agent/turn-finished") {
           this.opts.onTurnEvent?.(frame);
+          return;
+        }
+        if (frame.type === "task/phase") {
+          this.opts.onTaskPhase?.(frame);
           return;
         }
         if (frame.type !== "device/control") {
@@ -308,6 +315,15 @@ export class YuyiLink {
   ): Promise<void> {
     if (!this.hub?.connected) throw new Error("yuyi hub offline");
     await this.hub.sendTurnFinished({ agentId: binding.agentId, ...input });
+  }
+
+  /** v3 R6/G24：工单阶段事件上报（phase:stalled 等跨设备可见） */
+  async sendTaskPhase(
+    binding: YuyiBinding,
+    input: { taskId: string; phase: string; at?: number },
+  ): Promise<void> {
+    if (!this.hub?.connected) throw new Error("yuyi hub offline");
+    await this.hub.sendTaskPhase({ agentId: binding.agentId, ...input });
   }
 
   async requestApproval(

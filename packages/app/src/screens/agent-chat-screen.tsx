@@ -9,6 +9,7 @@ import {
 } from "react";
 import { ScrollView, Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
+import { useWeChatTasks } from "@/stores/wechat-task-store";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import Animated, {
   useAnimatedStyle,
@@ -57,7 +58,13 @@ import {
   type DeliveryKind,
 } from "@/yuyi/delivery-states";
 import { draftStore } from "@/stores/wechat-draft-store";
-import { topLevelModeStore, useMessageTarget, wechatUiStore } from "@/stores/wechat-mode-store";
+import {
+  peerToSelection,
+  selectionKey,
+  topLevelModeStore,
+  useMessageTarget,
+  wechatUiStore,
+} from "@/stores/wechat-mode-store";
 import { useWeChatData } from "@/stores/wechat-data-store";
 import { copyToClipboard } from "@/utils/copy-to-clipboard";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
@@ -233,6 +240,15 @@ export function AgentChatScreen({
   const client = useMemo(() => (host ? createYuyiClient(host) : null), [host]);
   const { conversations, peers, status, eventRevision, eventPeerKey, turnsByReplyTo } =
     useWeChatData(serverId);
+  // v3 §6.5②：该 Agent 的活跃票（头部工单徽章数据源）
+  const { rows: projectionRows } = useWeChatTasks(serverId);
+  const activeTask = useMemo(
+    () =>
+      projectionRows.find(
+        (row) => row.threadKey === peerKey && row.stage !== "closed" && row.stage !== "idle",
+      ),
+    [projectionRows, peerKey],
+  );
   const peerKind = resolvePeerKind(peerKindProp);
   const readOnly = peerKind === "observe";
   const peerTitle = title ?? peerKey;
@@ -382,9 +398,12 @@ export function AgentChatScreen({
     setTurnBusy(null);
     const savedPosition = wechatUiStore.getScrollPosition(peerKey);
     wasNearBottom.current = savedPosition === 0;
-    const saved = readOnly ? "" : draftStore.get(peerKey);
+    // v3 §6.0：草稿键统一走 selectionKey
+    const saved = readOnly
+      ? ""
+      : draftStore.get(selectionKey({ kind: "peer", key: peerKey, title: peerTitle }));
     setDraft(saved);
-  }, [peerKey, readOnly]);
+  }, [peerKey, peerTitle, readOnly]);
 
   useEffect(() => {
     if ((currentConversation?.unread ?? 0) > 0) {
@@ -431,13 +450,13 @@ export function AgentChatScreen({
       setPending,
       refresh,
       () => {
-        draftStore.clear(peerKey);
+        draftStore.clear(selectionKey({ kind: "peer", key: peerKey, title: peerTitle }));
         setDraft("");
         composerRef.current?.reset();
       },
       () => setSending(false),
     );
-  }, [client, draft, peerKey, readOnly, refresh, sending]);
+  }, [client, draft, peerKey, peerTitle, readOnly, refresh, sending]);
 
   const retryText = useCallback(
     (text: string) => {
@@ -555,12 +574,9 @@ export function AgentChatScreen({
         turn?.messages ?? messages,
       );
       draftStore.set(entry.key, snapshot);
-      topLevelModeStore.selectPeer({
-        key: entry.key,
-        title: entry.title,
-        kind: entry.kind,
-        serverId,
-      });
+      topLevelModeStore.selectPeer(
+        peerToSelection({ key: entry.key, title: entry.title, kind: entry.kind }, serverId),
+      );
       setForwardTurn(null);
     },
     [forwardTurn, messages, peerTitle, serverId],
@@ -575,7 +591,7 @@ export function AgentChatScreen({
   const firstUnreadId = firstUnreadMessageId(messages, unreadAtOpen.current);
   const selectSession = useCallback(
     (entry: YuyiChatEntry) => {
-      topLevelModeStore.selectPeer({ ...entry.peer, serverId });
+      topLevelModeStore.selectPeer(peerToSelection(entry.peer, serverId));
     },
     [serverId],
   );
@@ -588,6 +604,7 @@ export function AgentChatScreen({
         peerKind={peerKind}
         peerTitle={peerTitle}
         peerKey={peerKey}
+        serverId={serverId}
         sessionOptions={sessionOptions}
         onSelectSession={selectSession}
         role={role}
@@ -602,6 +619,7 @@ export function AgentChatScreen({
         onGoWorkbench={goWorkbench}
         onRefresh={refresh}
         onForwardWholeConversation={forwardWholeConversation}
+        activeTask={activeTask}
       />
       <ChatMessagesPane
         scrollRef={scrollRef}
@@ -661,6 +679,7 @@ export function ChatHeaderPane({
   peerKind,
   peerTitle,
   peerKey,
+  serverId,
   sessionOptions,
   onSelectSession,
   role,
@@ -675,10 +694,13 @@ export function ChatHeaderPane({
   onGoWorkbench,
   onRefresh,
   onForwardWholeConversation,
+  activeTask,
 }: {
   peerKind: "owner" | "agent" | "observe";
   peerTitle: string;
   peerKey: string;
+  /** v3 §6.5②：徽章点击跳任务会话需要 serverId */
+  serverId: string;
   sessionOptions: YuyiChatEntry[];
   onSelectSession: (entry: YuyiChatEntry) => void;
   role?: string;
@@ -693,6 +715,8 @@ export function ChatHeaderPane({
   onGoWorkbench: () => void;
   onRefresh: () => void | Promise<void>;
   onForwardWholeConversation: () => void;
+  /** v3 §6.5②：该 Agent 的活跃票（头部可点击工单徽章） */
+  activeTask?: { taskId: string; stage: string };
 }): ReactElement {
   const { t } = useTranslation();
   return (
@@ -704,6 +728,18 @@ export function ChatHeaderPane({
             {peerTitle}
           </Text>
           <AgentIdentityBadge role={role} isLocal={isLocal} device={device} />
+          {/* v3 §6.5②：票活跃时头部可点击工单徽章（点击跳任务会话） */}
+          {activeTask ? (
+            <PressHighlight
+              accessibilityRole="button"
+              accessibilityLabel={t("wechat.activeTicket")}
+              onPress={() =>
+                topLevelModeStore.selectPeer({ kind: "task", taskId: activeTask.taskId, serverId })
+              }
+            >
+              <Text style={styles.ticketBadge}>{t("wechat.activeTicket")}</Text>
+            </PressHighlight>
+          ) : null}
           {readOnly ? <Text style={styles.observeTag}>{t("agentChat.observeTag")}</Text> : null}
         </View>
         <View style={styles.activityRow}>
@@ -1528,6 +1564,15 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 1,
   },
   observeTag: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.code },
+  ticketBadge: {
+    color: theme.colors.accentBright,
+    fontSize: theme.fontSize.code,
+    borderWidth: 1,
+    borderColor: theme.colors.accentBright,
+    borderRadius: theme.borderRadius.full,
+    paddingHorizontal: theme.spacing[2],
+    paddingVertical: 1,
+  },
   activityRow: {
     flexDirection: "row",
     alignItems: "center",

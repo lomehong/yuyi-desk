@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { YuyiBinding } from "./link.js";
 
 vi.mock("../agent/agent-prompt.js", async (importOriginal) => {
@@ -45,6 +48,8 @@ function setup(waitResult: unknown = { status: "permission", permission: permiss
     agentManager: manager as never,
     agentStorage: {} as never,
     logger: logger as never,
+    // 测试隔离（G29）：审批持久化落临时目录——否则 load() 读真实 ~/.yuyi-desk/approvals.json 污染用例
+    agentStoragePath: mkdtempSync(join(tmpdir(), "approval-flow-test-")),
   });
   const link = {
     sendTurnStarted: vi.fn(async () => undefined),

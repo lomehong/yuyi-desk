@@ -31,6 +31,8 @@ export interface ChatMessage {
   at: number;
   dir: "out" | "in";
   text: string;
+  /** v3：Trigger 语义分类（owner 直发/worker 回报/报告摘要/系统） */
+  triggerKind?: "owner" | "worker" | "report" | "system";
   /** 入向：发送方快照（渲染气泡头像/名字）；出向缺省=我 */
   from?: {
     name?: string;

@@ -12,12 +12,62 @@ export type AppTopLevelMode = "workbench" | "wechat";
 const STORAGE_KEY = "yuyi:top-level-mode";
 const PEER_STORAGE_KEY = "yuyi:wechat-selected-peer";
 
-/** 微信模式内选中的会话（左栏 ↔ 主区共享；切模式后保留） */
-export interface WeChatSelectedPeer {
-  key: string;
-  title: string;
-  kind: string;
-  serverId?: string;
+/** 微信模式内选中的会话（v3 §6.0 判别联合：总管 / 工单 / 直连 peer） */
+export type WeChatSelectedPeer =
+  | { kind: "router"; serverId?: string }
+  | { kind: "task"; taskId: string; serverId?: string }
+  | {
+      kind: "peer";
+      key: string;
+      title: string;
+      peerKind?: "owner" | "agent" | "observe";
+      serverId?: string;
+    };
+
+/** 旧 {key,title,kind} 会话条目 → 新选择模型（router/task 线程升格，其余归 peer） */
+export function peerToSelection(
+  peer: { key: string; title: string; kind?: string },
+  serverId?: string,
+): WeChatSelectedPeer {
+  const scope = serverId ? { serverId } : {};
+  if (peer.key === "router") return { kind: "router", ...scope };
+  if (peer.kind === "task") {
+    return {
+      kind: "task",
+      taskId: peer.key.startsWith("task:") ? peer.key.slice(5) : peer.key,
+      ...scope,
+    };
+  }
+  const result: Extract<WeChatSelectedPeer, { kind: "peer" }> = {
+    kind: "peer",
+    key: peer.key,
+    title: peer.title,
+  };
+  if (peer.kind === "owner" || peer.kind === "agent" || peer.kind === "observe") {
+    result.peerKind = peer.kind;
+  }
+  if (serverId) result.serverId = serverId;
+  return result;
+}
+
+/** 草稿/滚动键空间（v3 §6.0）：router | task:<id> | <peerKey> */
+export function selectionKey(peer: WeChatSelectedPeer): string {
+  if (peer.kind === "router") return "router";
+  if (peer.kind === "task") return `task:${peer.taskId}`;
+  return peer.key;
+}
+
+function sameSelection(a: WeChatSelectedPeer | null, b: WeChatSelectedPeer | null): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.serverId !== b.serverId) return false;
+  switch (a.kind) {
+    case "router":
+      return b.kind === "router";
+    case "task":
+      return b.kind === "task" && a.taskId === b.taskId;
+    case "peer":
+      return b.kind === "peer" && a.key === b.key;
+  }
 }
 
 export interface WeChatMessageTarget {
@@ -35,19 +85,49 @@ function readStoredPeer(): WeChatSelectedPeer | null {
   try {
     const raw = window.localStorage.getItem(PEER_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<WeChatSelectedPeer>;
-    if (
-      typeof parsed.key !== "string" ||
-      typeof parsed.title !== "string" ||
-      typeof parsed.kind !== "string"
-    )
-      return null;
-    return {
-      key: parsed.key,
-      title: parsed.title,
-      kind: parsed.kind,
-      ...(typeof parsed.serverId === "string" ? { serverId: parsed.serverId } : {}),
+    const parsed = JSON.parse(raw) as {
+      kind?: unknown;
+      key?: unknown;
+      title?: unknown;
+      taskId?: unknown;
+      peerKind?: unknown;
+      serverId?: unknown;
     };
+    const serverId = typeof parsed.serverId === "string" ? parsed.serverId : undefined;
+    const scope = serverId ? { serverId } : {};
+    if (parsed.kind === "router") return { kind: "router", ...scope };
+    if (parsed.kind === "task" && typeof parsed.taskId === "string") {
+      return { kind: "task", taskId: parsed.taskId, ...scope };
+    }
+    if (
+      parsed.kind === "peer" &&
+      typeof parsed.key === "string" &&
+      typeof parsed.title === "string"
+    ) {
+      const result: Extract<WeChatSelectedPeer, { kind: "peer" }> = {
+        kind: "peer",
+        key: parsed.key,
+        title: parsed.title,
+      };
+      if (
+        parsed.peerKind === "owner" ||
+        parsed.peerKind === "agent" ||
+        parsed.peerKind === "observe"
+      ) {
+        result.peerKind = parsed.peerKind;
+      }
+      if (serverId) result.serverId = serverId;
+      return result;
+    }
+    // 旧形态 {key,title,kind,serverId?} 迁移（v2 持久化兼容）
+    if (
+      typeof parsed.key === "string" &&
+      typeof parsed.title === "string" &&
+      typeof parsed.kind === "string"
+    ) {
+      return peerToSelection({ key: parsed.key, title: parsed.title, kind: parsed.kind }, serverId);
+    }
+    return null;
   } catch {
     return null;
   }
@@ -88,7 +168,6 @@ function writeStoredMutedPeers(peers: Set<string>): void {
 
 let mode: AppTopLevelMode = readStoredMode();
 let selectedPeer: WeChatSelectedPeer | null = readStoredPeer();
-let selectedTask: { rootTaskId: string; title: string; serverId?: string } | null = null;
 let selectedApprovalId: string | null = null;
 const mutedPeers = new Set(readStoredMutedPeers());
 const listeners = new Set<() => void>();
@@ -125,6 +204,8 @@ function subscribe(listener: () => void): () => void {
 
 let observeExpanded = false;
 let observeTouched = false;
+let tasksExpanded = true;
+let reassignOverlayOpen = false;
 let sidebarSearch = "";
 let directoryOpen = false;
 let directoryFilter = "";
@@ -143,24 +224,10 @@ export const topLevelModeStore = {
   subscribe,
   getPeer: () => selectedPeer,
   selectPeer(peer: WeChatSelectedPeer | null): void {
-    const taskChanged = selectedTask !== null || selectedApprovalId !== null;
-    if (
-      selectedPeer?.key === peer?.key &&
-      selectedPeer?.serverId === peer?.serverId &&
-      !taskChanged
-    )
-      return;
-    selectedTask = null;
+    if (sameSelection(selectedPeer, peer) && selectedApprovalId === null) return;
     selectedApprovalId = null;
     selectedPeer = peer;
     writeStoredPeer(peer);
-    for (const listener of listeners) listener();
-  },
-  selectTask(task: { rootTaskId: string; title: string; serverId?: string } | null): void {
-    selectedTask = task;
-    selectedApprovalId = null;
-    selectedPeer = null;
-    writeStoredPeer(null);
     for (const listener of listeners) listener();
   },
 };
@@ -169,12 +236,21 @@ export function useWeChatSelectedPeer(): WeChatSelectedPeer | null {
   return useSyncExternalStore(subscribe, () => selectedPeer);
 }
 
+/** v3：任务选择派生自判别联合（M2 消费方形状兼容：rootTaskId/title/serverId） */
 export function useWeChatSelectedTask(): {
   rootTaskId: string;
   title: string;
   serverId?: string;
 } | null {
-  return useSyncExternalStore(subscribe, () => selectedTask);
+  return useSyncExternalStore(subscribe, () =>
+    selectedPeer?.kind === "task"
+      ? {
+          rootTaskId: selectedPeer.taskId,
+          title: selectedPeer.taskId,
+          serverId: selectedPeer.serverId,
+        }
+      : null,
+  );
 }
 
 export function useWeChatSelectedApproval(): string | null {
@@ -189,6 +265,14 @@ export function useObserveExpanded(): boolean {
   return useSyncExternalStore(subscribe, () => observeExpanded);
 }
 
+export function useTasksExpanded(): boolean {
+  return useSyncExternalStore(subscribe, () => tasksExpanded);
+}
+
+export function useReassignOverlayOpen(): boolean {
+  return useSyncExternalStore(subscribe, () => reassignOverlayOpen);
+}
+
 export const wechatUiStore = {
   getObserveExpanded: () => observeExpanded,
   setObserveExpanded(v: boolean): void {
@@ -200,6 +284,23 @@ export const wechatUiStore = {
   expandObserveForUnread(): void {
     if (observeTouched || observeExpanded) return;
     observeExpanded = true;
+    notifyListeners();
+  },
+  getTasksExpanded: () => tasksExpanded,
+  setTasksExpanded(v: boolean): void {
+    if (tasksExpanded === v) return;
+    tasksExpanded = v;
+    notifyListeners();
+  },
+  isReassignOverlayOpen: () => reassignOverlayOpen,
+  openReassignOverlay(): void {
+    if (reassignOverlayOpen) return;
+    reassignOverlayOpen = true;
+    notifyListeners();
+  },
+  closeReassignOverlay(): void {
+    if (!reassignOverlayOpen) return;
+    reassignOverlayOpen = false;
     notifyListeners();
   },
   getSearch: () => sidebarSearch,
@@ -238,13 +339,14 @@ export const wechatUiStore = {
   getMessageTarget: () => messageTarget,
   openMessageResult(target: WeChatMessageTarget): void {
     messageTarget = target;
-    selectedTask = null;
-    selectedPeer = {
-      key: target.peerKey,
-      title: target.title ?? target.peerKey,
-      kind: target.kind ?? "agent",
-      serverId: target.serverId,
-    };
+    selectedPeer = peerToSelection(
+      {
+        key: target.peerKey,
+        title: target.title ?? target.peerKey,
+        kind: target.kind ?? "agent",
+      },
+      target.serverId,
+    );
     writeStoredPeer(selectedPeer);
     notifyListeners();
   },
@@ -255,7 +357,6 @@ export const wechatUiStore = {
   },
   openApproval(approvalId: string): void {
     selectedApprovalId = approvalId;
-    selectedTask = null;
     notifyListeners();
   },
   closeApproval(): void {

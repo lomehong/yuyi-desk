@@ -79,7 +79,8 @@ describe("YuyiShellTopbar", () => {
     );
 
     const toggle = screen.getByTestId("yuyi-sidebar-menu-toggle");
-    expect(toggleStyle.current).toEqual([{ marginLeft: { xs: 0, md: 0 } }, undefined]);
+    // 上游 sidebar-menu-toggle 现代化后桌面端为负 margin 对齐（#6431）；同步测试期望到当前行为
+    expect(toggleStyle.current).toEqual([{ marginLeft: { xs: 0, md: -8 } }, undefined]);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
 
     fireEvent.click(screen.getByTestId("mode-wechat"));

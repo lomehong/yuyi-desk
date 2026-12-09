@@ -274,7 +274,28 @@ export class TicketWriter {
         }),
         {
           effects: [
-            { kind: "deliver", key: `${taskId}:dispatch` },
+            {
+              // 澄清后派单必须携带 payload（message+workerId）——deliverTicket 无 payload 直接跳过
+              kind: "deliver",
+              key: `${taskId}:dispatch`,
+              payload: {
+                workerId,
+                message: {
+                  id: current.mandate?.originTriggerId ?? `${taskId}-clarify`,
+                  mode: "notify",
+                  text: current.mandate?.scope ?? current.title ?? "",
+                  from: {
+                    name: "owner",
+                    device: "yuyi-desk",
+                    sessionID: "owner:router",
+                  },
+                  to: { target: workerId },
+                  time: at,
+                  taskId,
+                  expectReply: true,
+                },
+              },
+            },
             { kind: "sse", key: `${taskId}:clarify-dispatch` },
           ],
         },

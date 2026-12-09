@@ -1,4 +1,11 @@
-import { appendFileSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { WorkerRegistry } from "./worker-registry.js";
 
@@ -366,9 +373,15 @@ export class RouterCall {
     // 按月轮转 + 90 天保留（R5）
     const month = new Date(this.now()).toISOString().slice(0, 7);
     try {
-      const currentMonth = statSync(file).mtime.toISOString().slice(0, 7);
-      if (currentMonth !== month) {
-        renameSync(file, join(this.dir, `router-audit-${currentMonth}.jsonl`));
+      // 轮转判定用「上次写入的业务时间」而非 mtime——mtime 是墙上时间，
+      // 与 this.now()（可注入/回放的逻辑时钟）比较永远错位：测试每次写入都误轮转，
+      // 生产跨月首条也会卷走上月文件后只剩 1 条。读文件首条 at 才是归属月份的权威。
+      const first = readFileSync(file, "utf8")
+        .split("\n")
+        .find((line) => line !== "");
+      const lastWriteMonth = first ? String(JSON.parse(first).at ?? "").slice(0, 7) : month;
+      if (lastWriteMonth !== month) {
+        renameSync(file, join(this.dir, `router-audit-${lastWriteMonth}.jsonl`));
       }
     } catch {
       // 文件不存在 = 新周期首条

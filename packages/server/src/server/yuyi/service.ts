@@ -483,6 +483,21 @@ export class YuyiService {
       messageId: input.messageId ?? randomUUID(),
       myName: input.myName,
     });
+    // v3 §6.2：Owner 指令气泡落盘（Trigger 可视化）——直连 sendAsOwner 有同款落盘，
+    // 管线路径此前缺失导致总管会话只见 system 回信、不见 Owner 自己说的话
+    if (this.chats) {
+      await this.chats.append(
+        { key: input.to, title: isTask ? "任务会话" : "总管", kind: "task" },
+        {
+          id: input.messageId ?? randomUUID(),
+          at: Date.now(),
+          dir: "out",
+          triggerKind: "owner",
+          text: input.text,
+          from: { name: input.myName ?? "我" },
+        },
+      );
+    }
     await this.drainTaskEffects();
     return resolution;
   }

@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../../..");
-const yuyiRepo = resolve(repo, "..", "Yuyi");
+const yuyiRepo = resolve(repo, "../..");
 const nodeExe = "C:/Program Files/nodejs/node.exe";
 const out = resolve(here, "../src-tauri/resources");
 const packs = resolve(here, "../.packs");

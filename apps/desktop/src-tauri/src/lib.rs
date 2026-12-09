@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
-mod desktop_commands;mod tray;
+mod tray;
 
 type DaemonSlot = Arc<Mutex<Option<Child>>>;
 
@@ -309,9 +309,7 @@ pub fn run() {
             daemon_status,
             yuyi_daemon_info,
             yuyi_local_credential,
-            yuyi_daemon_log_tail,
-            desktop_commands::desktop_get_system_idle_time,
-            desktop_commands::garbage_collect_attachment_files
+            yuyi_daemon_log_tail
         ])
         .setup(move |app| {
             tray::install(app.handle())?;
@@ -480,26 +478,6 @@ struct PreviewMessage {
 }
 
 #[derive(serde::Deserialize, Default)]
-struct ApprovalListSnapshot {
-    #[serde(default)]
-    approvals: Vec<ApprovalRecord>,
-}
-
-#[derive(serde::Deserialize, Default)]
-struct ApprovalRecord {
-    #[serde(default, rename = "approvalId")]
-    approval_id: String,
-    #[serde(default, rename = "agentId")]
-    agent_id: String,
-    #[serde(default)]
-    summary: String,
-    #[serde(default, rename = "expiresAt")]
-    expires_at: u64,
-    #[serde(default)]
-    state: String,
-}
-
-#[derive(serde::Deserialize, Default)]
 struct ChatPreviewSnapshot {
     #[serde(default)]
     messages: Vec<PreviewMessage>,
@@ -525,10 +503,6 @@ fn notification_route(peer_key: &str) -> serde_json::Value {
     serde_json::json!({ "peerKey": peer_key })
 }
 
-fn approval_notification_route(peer_key: &str, approval_id: &str) -> serde_json::Value {
-    serde_json::json!({ "peerKey": peer_key, "approvalId": approval_id })
-}
-
 /// 通知桥主循环（UI v2 批次1 数据源切换）：
 /// 旧实现轮询 Hub `/api/yuyi/unread`（inbox 计数）——Owner 在线时回信走 notify
 /// 直投不进 inbox，桌面通知永不弹（F1 反转）。新实现轮询 daemon 本地
@@ -538,7 +512,6 @@ fn notify_loop(app: tauri::AppHandle) {
     let mut baseline_total: i64 = -1;
     let mut last_notified_at: HashMap<String, u64> = HashMap::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut approval_states: HashMap<String, String> = HashMap::new();
     let mut last_toast_at: HashMap<String, u64> = HashMap::new();
     let mut pending: std::collections::BTreeMap<String, (String, usize, String)> =
         std::collections::BTreeMap::new();
@@ -561,29 +534,6 @@ fn notify_loop(app: tauri::AppHandle) {
         let increased = snapshot.unread > baseline_total;
         baseline_total = snapshot.unread;
         let now_ms = now_millis();
-
-        if let Some(value) = http_get_json(&format!("{base}/api/yuyi/approvals")) {
-            if let Ok(list) = serde_json::from_value::<ApprovalListSnapshot>(value) {
-                for approval in list.approvals {
-                    if approval.approval_id.is_empty() || approval.expires_at <= now_ms {
-                        continue;
-                    }
-                    let previous = approval_states.insert(
-                        approval.approval_id.clone(),
-                        approval.state.clone(),
-                    );
-                    if previous.as_deref() == Some("pending") || approval.state != "pending" {
-                        continue;
-                    }
-                    let peer_key = format!("approval:{}", approval.approval_id);
-                    let pending = pending
-                        .entry(format!("审批 · {} · {}", approval.agent_id, approval.approval_id))
-                        .or_insert_with(|| (peer_key.clone(), 0, String::new()));
-                    pending.1 += 1;
-                    pending.2 = approval.summary.chars().take(60).collect();
-                }
-            }
-        }
 
         if increased {
             let Some(value) = http_get_json(&format!("{base}/api/yuyi/chat/list")) else {
@@ -692,7 +642,7 @@ fn notify_loop(app: tauri::AppHandle) {
                 .builder()
                 .title(format!("御驿 · {sender}"))
                 .body(merged_notification_body(count, &last_text))
-                .extra("route", peer_key.strip_prefix("approval:").map(|approval_id| approval_notification_route(&peer_key, approval_id)).unwrap_or_else(|| notification_route(&peer_key)))
+                .extra("route", notification_route(&peer_key))
                 .show();
             if shown.is_ok() {
                 last_toast_at.insert(sender, now_ms);
@@ -731,7 +681,7 @@ fn daemon_base_url() -> Option<String> {
 
 #[cfg(test)]
 mod notification_tests {
-    use super::{approval_notification_route, merged_notification_body, notification_route, preview_since};
+    use super::{merged_notification_body, notification_route, preview_since};
 
     #[test]
     fn a_new_peer_previews_from_the_beginning_so_its_first_recent_message_is_visible() {
@@ -752,12 +702,6 @@ mod notification_tests {
     fn the_notification_route_preserves_the_canonical_peer_key() {
         let route = notification_route("agent-1:workspace-a");
         assert_eq!(route["peerKey"], "agent-1:workspace-a");
-
-        let task_route = notification_route("task:task_root");
-        assert_eq!(task_route["peerKey"], "task:task_root");
-
-        let approval_route = approval_notification_route("approval:approval-1", "approval-1");
-        assert_eq!(approval_route["approvalId"], "approval-1");
     }
 }
 
